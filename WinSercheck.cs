@@ -19,9 +19,9 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("WinSercheck")]
 [assembly: AssemblyProduct("WinSercheck - Windows Server Config & Health Checker (In Development)")]
-[assembly: AssemblyVersion("0.1.0.0")]
-[assembly: AssemblyFileVersion("0.1.0.0")]
-[assembly: AssemblyInformationalVersion("0.1.0-dev")]
+[assembly: AssemblyVersion("0.2.0.0")]
+[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyInformationalVersion("0.2.0-dev")]
 
 namespace WinSercheck
 {
@@ -30,7 +30,7 @@ namespace WinSercheck
     // =========================================================================
     public sealed class ServerReport
     {
-        public string ReportVersion = "0.1.0-dev (In Development)";
+        public string ReportVersion = "0.2.0-dev (In Development)";
         public string Hostname = Environment.MachineName;
         public string Domain = "";
         public string OsName = "";
@@ -38,6 +38,7 @@ namespace WinSercheck
         public string Cpu = "";
         public string Memory = "";
         public string LastPatch = "Unknown";
+        public int LastPatchDaysAgo = -1;
         public int UptimeDays;
         public bool PendingReboot;
         public string PendingRebootReason = "None";
@@ -46,12 +47,14 @@ namespace WinSercheck
         public string TimeServiceState = "Unknown";
         public string GeneratedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
 
+        public int HealthScore = 100;
         public int EventCriticalCount24h;
         public int EventErrorCount24h;
         public bool EventScanCapped;
         public string AvOverallStatus = "WARN";
         public string AvSummary = "Unknown";
 
+        public List<FindingItem> Findings = new List<FindingItem>();
         public List<AvProductItem> AvProducts = new List<AvProductItem>();
         public List<EventLogSummaryItem> RecentEvents = new List<EventLogSummaryItem>();
 
@@ -75,6 +78,7 @@ namespace WinSercheck
         public List<HostsEntry> Hosts = new List<HostsEntry>();
     }
 
+    public sealed class FindingItem { public string Severity = "WARN"; public string Category = ""; public string Finding = ""; public string Detail = ""; public string Recommendation = ""; public string SectionId = ""; }
     public sealed class AvProductItem { public string Product = ""; public string Component = ""; public string State = ""; public string Details = ""; public string Status = "INFO"; }
     public sealed class EventLogSummaryItem { public string LogName = ""; public string Level = ""; public int EventId; public string Source = ""; public int Count; public string LatestTime = ""; public string SampleMessage = ""; public string Status = "WARN"; }
     public sealed class InstalledFeatureItem { public int Id; public int ParentId; public string Name = ""; }
@@ -173,7 +177,7 @@ namespace WinSercheck
             }
 
             Directory.CreateDirectory(outputDir);
-            Console.WriteLine("Running WinSercheck [v0.1-dev | In Development] (native mode - zero PowerShell)...");
+            Console.WriteLine("Running WinSercheck [v0.2-dev | In Development] (native mode - zero PowerShell)...");
 
             var report = new ServerReport();
             CollectCore(report);
@@ -184,6 +188,7 @@ namespace WinSercheck
             CollectScheduledTasks(report);
             CollectHostsFile(report);
             CollectRoleModules(report, features);
+            EvaluateFindings(report);
 
             var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
             string jsonText = serializer.Serialize(report);
@@ -202,15 +207,14 @@ namespace WinSercheck
                 Console.WriteLine("[OK] Separate JSON file written:        " + jsonPath);
             }
 
-            int pass = report.Hardening.Count(delegate(HardeningCheck c) { return c.Status == "PASS"; });
-            int fail = report.Hardening.Count(delegate(HardeningCheck c) { return c.Status == "FAIL"; });
+            int critF = report.Findings.Count(delegate(FindingItem f) { return f.Severity == "FAIL"; });
+            int warnF = report.Findings.Count(delegate(FindingItem f) { return f.Severity == "WARN"; });
             int vendorApps = report.InstalledSoftware.Count(delegate(InstalledSoftwareItem a) { return a.IsThirdParty; });
             int vendorSvcs = report.VendorAndAlertServices.Count(delegate(ServiceDetailItem s) { return s.Category.StartsWith("Vendor"); });
 
             Console.WriteLine(string.Format(
-                "Summary: {0} | 24h Events: {1} Crit/{2} Err | AV: {3} | Hardening {4}/{5} ({6} Fail) | Vendor Apps: {7} | Vendor Svcs: {8} | Roles: {9}",
-                report.Hostname, report.EventCriticalCount24h, report.EventErrorCount24h, report.AvSummary,
-                pass, report.Hardening.Count, fail, vendorApps, vendorSvcs, report.RoleModules.Count));
+                "Summary: {0} | Health: {1}/100 ({2} Crit, {3} Warn) | 24h Events: {4} Crit/{5} Err | AV: {6} | Vendor Apps: {7} | Vendor Svcs: {8}",
+                report.Hostname, report.HealthScore, critF, warnF, report.EventCriticalCount24h, report.EventErrorCount24h, report.AvSummary, vendorApps, vendorSvcs));
             return 0;
         }
 
@@ -294,7 +298,11 @@ namespace WinSercheck
                             latestId = Str(o["HotFixID"]);
                         }
                     }
-                    if (latest > DateTime.MinValue) report.LastPatch = latest.ToString("yyyy-MM-dd") + " (" + latestId + ")";
+                    if (latest > DateTime.MinValue)
+                    {
+                        report.LastPatchDaysAgo = Math.Max(0, (int)(DateTime.Now - latest).TotalDays);
+                        report.LastPatch = latest.ToString("yyyy-MM-dd") + " (" + latestId + ", " + report.LastPatchDaysAgo + "d ago)";
+                    }
                     else if (count > 0) report.LastPatch = count + " hotfix(es) installed";
                 }
             }
@@ -419,19 +427,16 @@ namespace WinSercheck
         // =====================================================================
         private static void CollectDailyHealthAndAv(ServerReport report)
         {
-            // A. Windows Time Service (W32Time / NTP) — critical for Kerberos & pre-migration
             report.TimeServiceState = GetServiceState("W32Time");
             report.TimeSyncType = Str(GetRegValue(@"SYSTEM\CurrentControlSet\Services\W32Time\Parameters", "Type"), "Unknown");
             report.NtpServer = Str(GetRegValue(@"SYSTEM\CurrentControlSet\Services\W32Time\Parameters", "NtpServer"), "Not Configured");
 
-            // B. Antivirus / EDR Detection (Defender WMI + Known Enterprise Agents + SecurityCenter2)
             bool hasActiveThirdParty = false;
             bool defenderActive = false;
             bool defenderFound = false;
             int sigAgeDays = -1;
             string activeProductName = "";
 
-            // B1. Scan known enterprise AV / EDR services first (works on all Windows Server versions)
             foreach (string[] entry in KnownAvServices)
             {
                 string svcName = entry[0];
@@ -456,7 +461,6 @@ namespace WinSercheck
                 }
             }
 
-            // B2. Microsoft Defender via native WMI (root\Microsoft\Windows\Defender -> MSFT_MpComputerStatus)
             try
             {
                 var scope = new ManagementScope(@"\\.\root\Microsoft\Windows\Defender");
@@ -508,7 +512,6 @@ namespace WinSercheck
             }
             catch
             {
-                // Fallback to WinDefend service + registry if Defender WMI namespace unavailable
                 if (ServiceExists("WinDefend"))
                 {
                     defenderFound = true;
@@ -531,7 +534,6 @@ namespace WinSercheck
                 }
             }
 
-            // B3. Optional SecurityCenter2 WMI check (if present on hybrid/client-like builds)
             try
             {
                 var scScope = new ManagementScope(@"\\.\root\SecurityCenter2");
@@ -588,7 +590,6 @@ namespace WinSercheck
                 report.AvSummary = "No Active AV/EDR";
             }
 
-            // C. 24-Hour Critical & Error Event Logs (System & Application) via EventLogReader (fast XPath)
             var grouped = new Dictionary<string, EventLogSummaryItem>(StringComparer.OrdinalIgnoreCase);
             string[] logNames = new string[] { "System", "Application" };
             string xpath = "*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 86400000]]]";
@@ -699,7 +700,6 @@ namespace WinSercheck
         {
             string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
 
-            // Vendor Services, Custom Accounts & Stopped Auto Services
             try
             {
                 var list = new List<ServiceDetailItem>();
@@ -739,7 +739,6 @@ namespace WinSercheck
             }
             catch { }
 
-            // Listening TCP & UDP Ports -> Process Map
             var procMap = BuildProcessMap();
             var ports = new List<ListeningPortItem>();
             var seenPorts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -811,7 +810,6 @@ namespace WinSercheck
                 .ThenBy(delegate(ListeningPortItem p) { return p.Port; })
                 .ToList();
 
-            // Installed Vendor & System Software (64-bit & 32-bit)
             var seenApps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var apps = new List<InstalledSoftwareItem>();
             string[] regPaths = new string[] { @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall", @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall" };
@@ -861,7 +859,6 @@ namespace WinSercheck
                 .ThenBy(delegate(InstalledSoftwareItem a) { return a.Name; }, StringComparer.OrdinalIgnoreCase)
                 .ToList();
 
-            // Custom Inbound Windows Firewall Rules
             var fwRules = new List<FirewallRuleItem>();
             try
             {
@@ -908,7 +905,6 @@ namespace WinSercheck
             catch { }
             report.CustomFirewallRules = fwRules.OrderBy(delegate(FirewallRuleItem r) { return r.Status == "WARN" ? 0 : 1; }).ThenBy(delegate(FirewallRuleItem r) { return r.Name; }).ToList();
 
-            // LocalMachine\My SSL Certificates
             try
             {
                 var store = new X509Store(StoreName.My, StoreLocation.LocalMachine);
@@ -1570,7 +1566,118 @@ namespace WinSercheck
         }
 
         // =====================================================================
-        // 6. COMBINED OFFLINE HTML + EMBEDDED JSON REPORT BUILDER
+        // 5B. EXECUTIVE FINDINGS ENGINE & 0-100 HEALTH SCORE
+        // =====================================================================
+        private static void EvaluateFindings(ServerReport r)
+        {
+            var f = r.Findings;
+
+            // Patch Age
+            if (r.LastPatchDaysAgo > 120)
+                AddF(f, "FAIL", "Patches", "Last hotfix installed over 120 days ago", r.LastPatch, "Apply latest Windows Server cumulative updates promptly.", "sec-system");
+            else if (r.LastPatchDaysAgo > 60)
+                AddF(f, "WARN", "Patches", "Last hotfix installed over 60 days ago", r.LastPatch, "Plan Windows Update patching in the next maintenance window.", "sec-system");
+
+            // Disk Free Space
+            foreach (VolumeInfo v in r.Volumes)
+            {
+                if (v.FreePercent < 15.0)
+                    AddF(f, "FAIL", "Storage", "Critical low disk space on " + v.Drive, v.FreeGB + " GB free / " + v.SizeGB + " GB (" + v.FreePercent + "%)", "Free disk space or expand volume immediately.", "sec-system");
+                else if (v.FreePercent < 25.0)
+                    AddF(f, "WARN", "Storage", "Low disk space on " + v.Drive, v.FreeGB + " GB free / " + v.SizeGB + " GB (" + v.FreePercent + "%)", "Monitor disk growth and clean old logs/backups.", "sec-system");
+            }
+
+            // Pending Reboot
+            if (r.PendingReboot)
+                AddF(f, "WARN", "System", "Server has a pending reboot", "Reason: " + r.PendingRebootReason, "Schedule a reboot before patching or migration.", "sec-system");
+
+            // AV / EDR
+            if (r.AvOverallStatus == "FAIL")
+                AddF(f, "FAIL", "AV / EDR", "Antivirus / EDR protection inactive or missing", r.AvSummary, "Verify Defender or enterprise AV/EDR agent is running and signatures are updated.", "sec-health");
+            else if (r.AvOverallStatus == "WARN")
+                AddF(f, "WARN", "AV / EDR", "Antivirus / EDR warning detected", r.AvSummary, "Check AV signature age or agent health in Daily Health section.", "sec-health");
+
+            // 24h Events
+            if (r.EventCriticalCount24h > 0)
+                AddF(f, "FAIL", "Event Logs", r.EventCriticalCount24h + " Critical event(s) in last 24 hours", "System & Application logs", "Investigate top Critical Event IDs immediately.", "sec-health");
+            if (r.EventErrorCount24h > 0)
+                AddF(f, "WARN", "Event Logs", r.EventErrorCount24h + (r.EventScanCapped ? "+" : "") + " Error event(s) in last 24 hours", r.RecentEvents.Count + " unique event source/ID group(s)", "Review recurring Error Event IDs for failing services or apps.", "sec-health");
+
+            // Time Sync
+            if (!Eq(r.TimeServiceState, "Running"))
+                AddF(f, "WARN", "Time Sync", "Windows Time service (W32Time) is not running", "State: " + r.TimeServiceState, "Start W32Time to prevent Kerberos/AD time skew.", "sec-health");
+
+            // Stopped Auto Services
+            int osStoppedWarn = 0;
+            foreach (ServiceDetailItem s in r.VendorAndAlertServices)
+            {
+                if (s.Status == "FAIL")
+                    AddF(f, "FAIL", "Services", "Stopped automatic vendor service: " + s.DisplayName, s.ServiceName + " (RunAs: " + s.RunAs + ")", "Start the service or switch Startup Type to Manual/Disabled if unused.", "sec-services");
+                else if (s.Status == "WARN")
+                    osStoppedWarn++;
+            }
+            if (osStoppedWarn > 0)
+                AddF(f, "WARN", "Services", osStoppedWarn + " automatic OS service(s) stopped", "Non-whitelisted Windows services", "Verify whether stopped OS services should be running.", "sec-services");
+
+            // SSL Certificates
+            foreach (CertificateItem c in r.Certificates)
+            {
+                if (c.Status == "FAIL")
+                    AddF(f, "FAIL", "SSL Cert", "Expired SSL certificate: " + c.Subject, "Expired on " + c.ExpiresOn + " (" + c.DaysRemaining + "d)", "Renew or remove expired certificate from LocalMachine\\My.", "sec-certs");
+                else if (c.Status == "WARN")
+                    AddF(f, "WARN", "SSL Cert", "SSL certificate expiring soon: " + c.Subject, "Expires " + c.ExpiresOn + " (" + c.DaysRemaining + "d left)", "Renew certificate before expiration.", "sec-certs");
+            }
+
+            // Wide-Open Custom Firewall Rules
+            int wideFw = r.CustomFirewallRules.Count(delegate(FirewallRuleItem fw) { return fw.Status == "WARN"; });
+            if (wideFw > 0)
+                AddF(f, "WARN", "Firewall", wideFw + " wide-open custom inbound firewall rule(s)", "Action=Allow, Ports=Any, Program=Any", "Restrict custom inbound rules to specific ports or executables.", "sec-certs");
+
+            // Security Hardening
+            int hardWarn = 0;
+            foreach (HardeningCheck h in r.Hardening)
+            {
+                if (h.Status == "FAIL")
+                    AddF(f, "FAIL", "Security", h.Control, "Current: " + h.Current, "Recommended: " + h.Recommended, "sec-hardening");
+                else if (h.Status == "WARN")
+                    hardWarn++;
+            }
+            if (hardWarn > 0)
+                AddF(f, "WARN", "Security", hardWarn + " security hardening control(s) below recommended baseline", "Review WARN rows in Security Hardening Baseline", "Harden logging, LSA protection, or NTLM/SMB client settings per policy.", "sec-hardening");
+
+            // Failed Scheduled Tasks
+            foreach (ScheduledTaskItem t in r.Tasks)
+            {
+                if (t.Status == "FAIL")
+                    AddF(f, "FAIL", "Tasks", "Custom scheduled task failed: " + t.Name, "Result " + t.ResultHex + " (Last run: " + t.LastRun + ")", "Check task credentials, script path, and Task Scheduler history.", "sec-tasks");
+            }
+
+            // Extra Local Admins
+            int extraAdmins = r.LocalAdmins.Count(delegate(LocalAdminMember a) { return a.Status == "WARN"; });
+            if (extraAdmins > 0)
+                AddF(f, "WARN", "Access", extraAdmins + " non-default local administrator account(s)", "Members of Administrators (S-1-5-32-544)", "Confirm extra local admin accounts are authorized.", "sec-admins");
+
+            // Role Modules
+            foreach (RoleModuleReport m in r.RoleModules)
+            {
+                if (m.Status == "FAIL" || m.Status == "WARN")
+                    AddF(f, m.Status, "Roles", "Role module alert: " + m.RoleName, "Status: " + m.Status, "Inspect role health table for stopped services or degraded components.", "sec-roles");
+            }
+
+            r.Findings = f.OrderBy(delegate(FindingItem x) { return x.Severity == "FAIL" ? 0 : 1; }).ToList();
+
+            int critCount = r.Findings.Count(delegate(FindingItem x) { return x.Severity == "FAIL"; });
+            int warnCount = r.Findings.Count(delegate(FindingItem x) { return x.Severity == "WARN"; });
+            r.HealthScore = Math.Max(0, 100 - (critCount * 12) - (warnCount * 4));
+        }
+
+        private static void AddF(List<FindingItem> list, string sev, string cat, string finding, string detail, string rec, string secId)
+        {
+            list.Add(new FindingItem { Severity = sev, Category = cat, Finding = finding, Detail = detail, Recommendation = rec, SectionId = secId });
+        }
+
+        // =====================================================================
+        // 6. COMBINED OFFLINE HTML + EMBEDDED JSON REPORT BUILDER (SIDEBAR + FINDINGS)
         // =====================================================================
         private static string BuildHtml(ServerReport r, string rawJson)
         {
@@ -1578,8 +1685,9 @@ namespace WinSercheck
             int passH = r.Hardening.Count(delegate(HardeningCheck x) { return x.Status == "PASS"; });
             int failH = r.Hardening.Count(delegate(HardeningCheck x) { return x.Status == "FAIL"; });
             int warnH = r.Hardening.Count(delegate(HardeningCheck x) { return x.Status == "WARN"; });
-            int pctH = totalH > 0 ? (int)Math.Round((passH / (double)totalH) * 100.0) : 100;
 
+            int critF = r.Findings.Count(delegate(FindingItem x) { return x.Severity == "FAIL"; });
+            int warnF = r.Findings.Count(delegate(FindingItem x) { return x.Severity == "WARN"; });
             int failedTasks = r.Tasks.Count(delegate(ScheduledTaskItem x) { return x.Status == "FAIL"; });
             int stoppedSvc = r.VendorAndAlertServices.Count(delegate(ServiceDetailItem x) { return x.Status == "FAIL"; });
             int expCerts = r.Certificates.Count(delegate(CertificateItem x) { return x.Status == "FAIL"; });
@@ -1587,63 +1695,107 @@ namespace WinSercheck
             int vendorApps = r.InstalledSoftware.Count(delegate(InstalledSoftwareItem x) { return x.IsThirdParty; });
             int vendorSvcs = r.VendorAndAlertServices.Count(delegate(ServiceDetailItem x) { return x.Category.StartsWith("Vendor"); });
             int vendorPorts = r.ListeningPorts.Count(delegate(ListeningPortItem x) { return x.IsVendorProcess; });
-            int avFails = r.AvOverallStatus == "FAIL" ? 1 : 0;
             int critEvents = r.EventCriticalCount24h;
 
-            string healthSecStatus = (critEvents > 0 || avFails > 0) ? "FAIL" : (r.EventErrorCount24h > 0 || r.AvOverallStatus == "WARN" || !Eq(r.TimeServiceState, "Running") ? "WARN" : "PASS");
-            int totalFails = failH + failedTasks + stoppedSvc + expCerts + avFails + (critEvents > 0 ? 1 : 0);
-            string ovStatus = totalFails > 0 ? "FAIL" : (warnH > 0 || warnCerts > 0 || r.PendingReboot || r.EventErrorCount24h > 0 ? "WARN" : "PASS");
-            string ovText = totalFails > 0 ? (totalFails + " Action Required") : (ovStatus == "WARN" ? "Warnings Found" : "Healthy");
-
+            string scoreStatus = r.HealthScore >= 80 ? "PASS" : (r.HealthScore >= 50 ? "WARN" : "FAIL");
+            string scoreColor = r.HealthScore >= 80 ? "#10b981" : (r.HealthScore >= 50 ? "#f59e0b" : "#e11d48");
+            string healthSecStatus = (critEvents > 0 || r.AvOverallStatus == "FAIL") ? "FAIL" : (r.EventErrorCount24h > 0 || r.AvOverallStatus == "WARN" || !Eq(r.TimeServiceState, "Running") ? "WARN" : "PASS");
             VolumeInfo lowVol = r.Volumes.OrderBy(delegate(VolumeInfo v) { return v.FreePercent; }).FirstOrDefault();
             string diskStatus = lowVol == null ? "PASS" : (lowVol.FreePercent < 15 ? "FAIL" : lowVol.FreePercent < 25 ? "WARN" : "PASS");
             string diskMain = lowVol != null ? (lowVol.Drive + " " + lowVol.FreePercent + "% free") : "N/A";
             string certStatus = expCerts > 0 ? "FAIL" : (warnCerts > 0 ? "WARN" : "INFO");
-            string diskRebootStatus = (diskStatus == "FAIL") ? "FAIL" : ((diskStatus == "WARN" || r.PendingReboot) ? "WARN" : "PASS");
+            string diskRebootStatus = (diskStatus == "FAIL" || r.LastPatchDaysAgo > 120) ? "FAIL" : ((diskStatus == "WARN" || r.PendingReboot || r.LastPatchDaysAgo > 60) ? "WARN" : "PASS");
 
-            var sb = new StringBuilder(65536);
+            var sb = new StringBuilder(90000);
             sb.AppendLine("<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"UTF-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">");
             sb.AppendLine("<title>WinSercheck (Dev) - " + E(r.Hostname) + "</title><style>");
-            sb.AppendLine(":root{--bg:#f8fafc;--card:#fff;--border:#e2e8f0;--text:#0f172a;--muted:#64748b;--navy:#0f172a;--indigo:#4f46e5}");
-            sb.AppendLine("*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}");
-            sb.AppendLine(".mono{font-family:Consolas,ui-monospace,monospace;font-size:12px;word-break:break-all}header{background:var(--navy);color:#fff;padding:14px 20px;position:sticky;top:0;z-index:20}");
-            sb.AppendLine(".wrap{max-width:1320px;margin:0 auto}.hdr-flex{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px}h1{margin:0;font-size:18px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}");
-            sb.AppendLine(".ver-pill{font-size:11px;background:#451a03;color:#fde68a;border:1px solid #b45309;padding:2px 9px;border-radius:99px;font-weight:600}.meta{font-size:12px;color:#94a3b8;margin-top:3px}");
+            sb.AppendLine(":root{--bg:#f8fafc;--card:#fff;--border:#e2e8f0;--text:#0f172a;--muted:#64748b;--navy:#0f172a;--indigo:#4f46e5;--side:#fff;--hover:#f8fafc;--kv:#f8fafc}");
+            sb.AppendLine("body.dark{--bg:#0b1120;--card:#111827;--border:#1f2937;--text:#f1f5f9;--muted:#94a3b8;--navy:#020617;--side:#0f172a;--hover:#1e293b;--kv:#1e293b}");
+            sb.AppendLine("*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text);line-height:1.45}");
+            sb.AppendLine(".mono{font-family:Consolas,ui-monospace,monospace;font-size:12px;word-break:break-all}");
+            sb.AppendLine("header{background:var(--navy);color:#fff;padding:12px 20px;position:sticky;top:0;z-index:30;border-bottom:1px solid #1e293b}");
+            sb.AppendLine(".hdr-flex{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:12px;max-width:1540px;margin:0 auto}h1{margin:0;font-size:17px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}");
+            sb.AppendLine(".ver-pill{font-size:11px;background:#451a03;color:#fde68a;border:1px solid #b45309;padding:2px 9px;border-radius:99px;font-weight:600}.meta{font-size:12px;color:#94a3b8;margin-top:2px}");
             sb.AppendLine(".btn{background:#1e293b;color:#e2e8f0;border:1px solid #334155;border-radius:7px;padding:6px 11px;font-size:12px;font-weight:600;cursor:pointer}.btn:hover{background:#334155}");
-            sb.AppendLine("main{padding:20px}.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(195px,1fr));gap:12px;margin-bottom:16px}.kpi{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:13px 14px}");
-            sb.AppendLine(".kpi-lbl{font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);display:flex;justify-content:space-between;align-items:center}.kpi-val{font-size:17px;font-weight:700;margin-top:7px}.kpi-sub{font-size:12px;color:var(--muted);margin-top:3px}");
-            sb.AppendLine(".bar{height:6px;background:#e2e8f0;border-radius:99px;margin-top:8px;overflow:hidden}.bar>div{height:100%;border-radius:99px}");
+            sb.AppendLine(".shell{display:flex;max-width:1540px;margin:0 auto;align-items:flex-start}");
+            sb.AppendLine(".sidebar{width:260px;flex-shrink:0;position:sticky;top:62px;max-height:calc(100vh - 62px);overflow-y:auto;background:var(--side);border-right:1px solid var(--border);padding:14px 12px}");
+            sb.AppendLine(".side-in{width:100%;padding:7px 10px;border:1px solid var(--border);border-radius:8px;font-size:12px;background:var(--bg);color:var(--text);margin-bottom:10px}");
+            sb.AppendLine(".nav-item{display:flex;justify-content:space-between;align-items:center;padding:7px 9px;border-radius:7px;color:var(--text);text-decoration:none;font-size:12px;font-weight:500;margin-bottom:2px;cursor:pointer}");
+            sb.AppendLine(".nav-item:hover{background:var(--hover)}.nav-cnt{font-size:11px;background:var(--kv);color:var(--muted);border:1px solid var(--border);padding:1px 7px;border-radius:99px;font-weight:600}");
+            sb.AppendLine("main{flex:1;min-width:0;padding:18px 22px}");
+            sb.AppendLine(".kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(185px,1fr));gap:12px;margin-bottom:16px}.kpi{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:13px 14px}");
+            sb.AppendLine(".kpi-lbl{font-size:11px;font-weight:700;text-transform:uppercase;color:var(--muted);display:flex;justify-content:space-between;align-items:center}.kpi-val{font-size:18px;font-weight:700;margin-top:6px}.kpi-sub{font-size:12px;color:var(--muted);margin-top:3px}");
+            sb.AppendLine(".bar{height:6px;background:var(--border);border-radius:99px;margin-top:8px;overflow:hidden}.bar>div{height:100%;border-radius:99px}");
             sb.AppendLine(".toolbar{background:var(--card);border:1px solid var(--border);border-radius:12px;padding:12px;margin-bottom:14px;display:flex;flex-direction:column;gap:10px}.toolbar-row{display:flex;flex-wrap:wrap;gap:10px;justify-content:space-between;align-items:center}");
-            sb.AppendLine(".toolbar input{flex:1;min-width:240px;max-width:440px;padding:7px 11px;border:1px solid var(--border);border-radius:8px;font-size:13px}.pills{display:flex;gap:6px;flex-wrap:wrap}");
-            sb.AppendLine(".pill,.cat-pill{border:1px solid var(--border);background:#f1f5f9;color:#334155;border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}.pill.active,.cat-pill.active{background:var(--indigo);color:#fff;border-color:var(--indigo)}");
-            sb.AppendLine("details{background:var(--card);border:1px solid var(--border);border-radius:12px;margin-bottom:13px;overflow:hidden}summary{padding:13px 16px;font-weight:700;font-size:14px;cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center}");
-            sb.AppendLine("summary::-webkit-details-marker{display:none}summary:hover{background:#f8fafc}.sum-sub{font-weight:500;font-size:12px;color:var(--muted);margin-left:8px}.sec-body{border-top:1px solid #f1f5f9;padding:14px 16px;overflow-x:auto}");
-            sb.AppendLine("table{width:100%;border-collapse:collapse;font-size:12px}th{text-align:left;font-size:11px;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--border);padding:8px;white-space:nowrap}td{border-bottom:1px solid #f1f5f9;padding:8px;vertical-align:top}tr:hover td{background:#f8fafc}");
+            sb.AppendLine(".toolbar input{flex:1;min-width:220px;max-width:440px;padding:7px 11px;border:1px solid var(--border);border-radius:8px;font-size:13px;background:var(--bg);color:var(--text)}.pills{display:flex;gap:6px;flex-wrap:wrap}");
+            sb.AppendLine(".pill,.cat-pill{border:1px solid var(--border);background:var(--kv);color:var(--text);border-radius:7px;padding:5px 10px;font-size:12px;font-weight:600;cursor:pointer}.pill.active,.cat-pill.active{background:var(--indigo);color:#fff;border-color:var(--indigo)}");
+            sb.AppendLine("details{background:var(--card);border:1px solid var(--border);border-radius:12px;margin-bottom:13px;overflow:hidden;scroll-margin-top:76px}summary{padding:13px 16px;font-weight:700;font-size:14px;cursor:pointer;list-style:none;display:flex;justify-content:space-between;align-items:center}");
+            sb.AppendLine("summary::-webkit-details-marker{display:none}summary:hover{background:var(--hover)}.sum-sub{font-weight:500;font-size:12px;color:var(--muted);margin-left:8px}.sec-body{border-top:1px solid var(--border);padding:14px 16px;overflow-x:auto}");
+            sb.AppendLine("table{width:100%;border-collapse:collapse;font-size:12px}th{text-align:left;font-size:11px;text-transform:uppercase;color:var(--muted);border-bottom:1px solid var(--border);padding:8px;white-space:nowrap}td{border-bottom:1px solid var(--border);padding:8px;vertical-align:top}tr:hover td{background:var(--hover)}");
             sb.AppendLine(".badge{display:inline-block;padding:2px 8px;border-radius:99px;font-size:11px;font-weight:700;white-space:nowrap}.b-PASS{background:#ecfdf5;color:#047857;border:1px solid #a7f3d0}.b-WARN{background:#fffbeb;color:#b45309;border:1px solid #fde68a}.b-FAIL{background:#fff1f2;color:#be123c;border:1px solid #fecdd3}.b-INFO{background:#f0f9ff;color:#0369a1;border:1px solid #bae6fd}.b-VENDOR{background:#eef2ff;color:#4338ca;border:1px solid #c7d2fe}");
-            sb.AppendLine(".kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:14px}.kv{background:#f8fafc;border:1px solid var(--border);border-radius:8px;padding:10px}.kv small{display:block;font-size:11px;color:var(--muted)}.kv strong{font-size:12px;word-break:break-word}.sub-hdr{margin:14px 0 8px;font-size:12px;font-weight:700;text-transform:uppercase;color:var(--muted)}.sub-hdr:first-child{margin-top:0}@media print{.no-print{display:none!important}header{position:static}}");
+            sb.AppendLine(".jump{color:var(--indigo);font-weight:600;text-decoration:none;white-space:nowrap}.jump:hover{text-decoration:underline}");
+            sb.AppendLine(".kv-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:10px;margin-bottom:14px}.kv{background:var(--kv);border:1px solid var(--border);border-radius:8px;padding:10px}.kv small{display:block;font-size:11px;color:var(--muted)}.kv strong{font-size:12px;word-break:break-word}.sub-hdr{margin:14px 0 8px;font-size:12px;font-weight:700;text-transform:uppercase;color:var(--muted)}.sub-hdr:first-child{margin-top:0}");
+            sb.AppendLine("@media(max-width:960px){.sidebar{display:none}}@media print{.no-print,.sidebar{display:none!important}header{position:static}}");
             sb.AppendLine("</style></head><body>");
 
-            sb.AppendLine("<header><div class=\"wrap hdr-flex\"><div><h1>" + E(r.Hostname) + " <span class=\"ver-pill\">v0.1-dev &middot; In Development</span></h1>");
+            sb.AppendLine("<header><div class=\"hdr-flex\"><div><h1>" + E(r.Hostname) + " <span class=\"ver-pill\">v0.2-dev &middot; In Development</span> " + Badge(scoreStatus) + "</h1>");
             sb.AppendLine("<div class=\"meta\">" + E(r.OsName) + " (Build " + E(r.OsBuild) + ") &middot; Domain: " + E(r.Domain) + " &middot; Generated " + E(r.GeneratedAt) + "</div></div>");
-            sb.AppendLine("<div class=\"no-print\" style=\"display:flex;gap:8px;flex-wrap:wrap\"><button class=\"btn\" onclick=\"downloadJson()\">Export JSON</button><button class=\"btn\" onclick=\"toggleAll(true)\">Expand All</button><button class=\"btn\" onclick=\"toggleAll(false)\">Collapse All</button><button class=\"btn\" onclick=\"window.print()\">Print / PDF</button></div></div></header><main class=\"wrap\">");
+            sb.AppendLine("<div class=\"no-print\" style=\"display:flex;gap:8px;flex-wrap:wrap\"><button class=\"btn\" onclick=\"toggleTheme()\">Light / Dark</button><button class=\"btn\" onclick=\"downloadJson()\">Export JSON</button><button class=\"btn\" onclick=\"toggleAll(true)\">Expand All</button><button class=\"btn\" onclick=\"toggleAll(false)\">Collapse All</button><button class=\"btn\" onclick=\"window.print()\">Print / PDF</button></div></div></header>");
 
-            // KPIs (6 balanced cards for Troubleshooting, Daily Health & Pre-Migration)
+            sb.AppendLine("<div class=\"shell\">");
+
+            // Left Sidebar TOC
+            sb.AppendLine("<aside class=\"sidebar no-print\">");
+            sb.AppendLine("<input id=\"navq\" class=\"side-in\" type=\"text\" placeholder=\"Filter sections...\" oninput=\"filterNav()\">");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-findings')\"><span>Executive Findings</span><span class=\"nav-cnt\">" + r.Findings.Count + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-system')\"><span>System &amp; Network</span><span class=\"nav-cnt\">" + r.Volumes.Count + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-health')\"><span>24h Events, AV &amp; NTP</span><span class=\"nav-cnt\">" + r.RecentEvents.Count + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-software')\"><span>Installed Software</span><span class=\"nav-cnt\">" + r.InstalledSoftware.Count + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-ports')\"><span>Listening Ports</span><span class=\"nav-cnt\">" + r.ListeningPorts.Count + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-services')\"><span>Vendor Services</span><span class=\"nav-cnt\">" + r.VendorAndAlertServices.Count + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-roles')\"><span>Windows Roles &amp; Features</span><span class=\"nav-cnt\">" + r.InstalledFeatures.Count + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-hardening')\"><span>Security Hardening</span><span class=\"nav-cnt\">" + passH + "/" + totalH + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-certs')\"><span>SSL Certs &amp; Firewall</span><span class=\"nav-cnt\">" + (r.Certificates.Count + r.CustomFirewallRules.Count) + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-admins')\"><span>Admins, Shares &amp; Env</span><span class=\"nav-cnt\">" + (r.LocalAdmins.Count + r.Shares.Count) + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-registry')\"><span>Registry &amp; Startup</span><span class=\"nav-cnt\">" + r.Registry.Count + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-tasks')\"><span>Task Scheduler</span><span class=\"nav-cnt\">" + r.Tasks.Count + "</span></a>");
+            sb.AppendLine("<a class=\"nav-item\" onclick=\"jumpTo('sec-hosts')\"><span>Local Hosts Table</span><span class=\"nav-cnt\">" + r.Hosts.Count + "</span></a>");
+            sb.AppendLine("</aside>");
+
+            sb.AppendLine("<main>");
+
+            // KPIs (6 balanced cards with 0-100 Health Score)
             sb.AppendLine("<section class=\"kpis\">");
-            sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Overall Health " + Badge(ovStatus) + "</div><div class=\"kpi-val\">" + E(ovText) + "</div><div class=\"kpi-sub\">" + failH + " sec &middot; " + stoppedSvc + " svc &middot; " + failedTasks + " task &middot; " + critEvents + " crit evt</div></div>");
+            sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Health Score " + Badge(scoreStatus) + "</div><div class=\"kpi-val\">" + r.HealthScore + " / 100</div><div class=\"bar\"><div style=\"width:" + r.HealthScore + "%;background:" + scoreColor + "\"></div></div></div>");
+            sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Findings Summary " + Badge(critF > 0 ? "FAIL" : warnF > 0 ? "WARN" : "PASS") + "</div><div class=\"kpi-val\">" + critF + " Crit / " + warnF + " Warn</div><div class=\"kpi-sub\">" + passH + "/" + totalH + " hardening passed</div></div>");
             sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">24h Events &amp; AV/EDR " + Badge(healthSecStatus) + "</div><div class=\"kpi-val\">" + critEvents + " Crit / " + r.EventErrorCount24h + (r.EventScanCapped ? "+" : "") + " Err</div><div class=\"kpi-sub\">AV: " + E(r.AvSummary) + "</div></div>");
-            sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Hardening Score <span>" + pctH + "%</span></div><div class=\"kpi-val\">" + passH + " / " + totalH + " Passed</div><div class=\"bar\"><div style=\"width:" + pctH + "%;background:" + (failH > 0 ? "#f59e0b" : "#10b981") + "\"></div></div></div>");
             sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Vendor Apps &amp; Services " + Badge(stoppedSvc > 0 ? "FAIL" : "VENDOR") + "</div><div class=\"kpi-val\">" + vendorApps + " Vendor Apps</div><div class=\"kpi-sub\">" + vendorSvcs + " vendor services (" + r.InstalledSoftware.Count + " total)</div></div>");
             sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Ports &amp; SSL Certs " + Badge(certStatus) + "</div><div class=\"kpi-val\">" + r.ListeningPorts.Count + " Active Ports</div><div class=\"kpi-sub\">" + vendorPorts + " vendor &middot; " + r.Certificates.Count + " SSL cert(s)</div></div>");
-            sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Disk, Reboot &amp; Roles " + Badge(diskRebootStatus) + "</div><div class=\"kpi-val\">" + E(diskMain) + "</div><div class=\"kpi-sub\">" + (r.PendingReboot ? "Reboot Pending" : "No Reboot") + " &middot; " + r.UptimeDays + "d up &middot; " + r.RoleModules.Count + " roles</div></div>");
+            sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Disk, Patch &amp; Reboot " + Badge(diskRebootStatus) + "</div><div class=\"kpi-val\">" + E(diskMain) + "</div><div class=\"kpi-sub\">" + (r.PendingReboot ? "Reboot Pending" : "No Reboot") + " &middot; " + r.UptimeDays + "d up</div></div>");
             sb.AppendLine("</section>");
 
+            // 0. Executive Summary of Findings (Prioritized action table with jump links)
+            sb.AppendLine("<details id=\"sec-findings\" class=\"sec-card\" data-cat=\"health\" open><summary><span>Executive Summary of Findings<span class=\"sum-sub\">" + critF + " action required, " + warnF + " warning(s)</span></span>" + Badge(critF > 0 ? "FAIL" : warnF > 0 ? "WARN" : "PASS") + "</summary><div class=\"sec-body\">");
+            if (r.Findings.Count == 0)
+            {
+                sb.AppendLine("<p style=\"font-size:12px;color:#047857\">No Critical or Warning findings detected. Server looks healthy!</p>");
+            }
+            else
+            {
+                sb.AppendLine("<table><thead><tr><th>Severity</th><th>Category</th><th>Finding</th><th>Detail</th><th>Recommended Action</th><th>Jump</th></tr></thead><tbody>");
+                foreach (FindingItem fi in r.Findings)
+                    sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(fi.Severity) + "\" data-vendor=\"1\"><td>" + Badge(fi.Severity) + "</td><td><strong>" + E(fi.Category) + "</strong></td><td><strong>" + E(fi.Finding) + "</strong></td><td class=\"mono\">" + E(fi.Detail) + "</td><td>" + E(fi.Recommendation) + "</td><td><a class=\"jump\" href=\"#" + E(fi.SectionId) + "\" onclick=\"jumpTo('" + E(fi.SectionId) + "');return false;\">See &rarr;</a></td></tr>");
+                sb.AppendLine("</tbody></table>");
+            }
+            sb.AppendLine("</div></details>");
+
             // Toolbar
-            sb.AppendLine("<section class=\"toolbar no-print\"><div class=\"toolbar-row\"><input id=\"q\" type=\"text\" placeholder=\"Search events, AV, apps, services, ports, firewall rules, certs, shares, tasks...\" oninput=\"applyFilters()\">");
+            sb.AppendLine("<section class=\"toolbar no-print\"><div class=\"toolbar-row\"><input id=\"q\" type=\"text\" placeholder=\"Search findings, events, AV, apps, services, ports, firewall rules, certs, shares, tasks...\" oninput=\"applyFilters()\">");
             sb.AppendLine("<div class=\"pills\"><button class=\"pill active\" data-f=\"ALL\" onclick=\"setFilter(this)\">All Rows</button><button class=\"pill\" data-f=\"VENDOR\" onclick=\"setFilter(this)\">Vendor Only</button><button class=\"pill\" data-f=\"FAIL\" onclick=\"setFilter(this)\">Fail</button><button class=\"pill\" data-f=\"WARN\" onclick=\"setFilter(this)\">Warn</button><button class=\"pill\" data-f=\"PASS\" onclick=\"setFilter(this)\">Pass</button></div></div>");
-            sb.AppendLine("<div class=\"pills\"><button class=\"cat-pill active\" data-cat=\"ALL\" onclick=\"setCategory(this)\">All Sections</button><button class=\"cat-pill\" data-cat=\"health\" onclick=\"setCategory(this)\">Daily Health, Events &amp; AV</button><button class=\"cat-pill\" data-cat=\"system\" onclick=\"setCategory(this)\">System, Shares, Admins &amp; Env</button><button class=\"cat-pill\" data-cat=\"vendor\" onclick=\"setCategory(this)\">Vendor Apps, Ports &amp; Services</button><button class=\"cat-pill\" data-cat=\"roles\" onclick=\"setCategory(this)\">Windows Roles &amp; Features</button><button class=\"cat-pill\" data-cat=\"security\" onclick=\"setCategory(this)\">Security, Firewall &amp; Certs</button><button class=\"cat-pill\" data-cat=\"ops\" onclick=\"setCategory(this)\">Registry, Tasks &amp; Hosts</button></div></section>");
+            sb.AppendLine("<div class=\"pills\"><button class=\"cat-pill active\" data-cat=\"ALL\" onclick=\"setCategory(this)\">All Sections</button><button class=\"cat-pill\" data-cat=\"health\" onclick=\"setCategory(this)\">Findings, Events &amp; AV</button><button class=\"cat-pill\" data-cat=\"system\" onclick=\"setCategory(this)\">System, Shares, Admins &amp; Env</button><button class=\"cat-pill\" data-cat=\"vendor\" onclick=\"setCategory(this)\">Vendor Apps, Ports &amp; Services</button><button class=\"cat-pill\" data-cat=\"roles\" onclick=\"setCategory(this)\">Windows Roles &amp; Features</button><button class=\"cat-pill\" data-cat=\"security\" onclick=\"setCategory(this)\">Security, Firewall &amp; Certs</button><button class=\"cat-pill\" data-cat=\"ops\" onclick=\"setCategory(this)\">Registry, Tasks &amp; Hosts</button></div></section>");
 
             // 1. System Hardware, Storage & Network
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"system\" open><summary><span>System Hardware, Storage &amp; Network<span class=\"sum-sub\">" + r.Volumes.Count + " volume(s), " + r.Network.Count + " NIC(s)</span></span>" + Badge(diskStatus) + "</summary><div class=\"sec-body\">");
+            sb.AppendLine("<details id=\"sec-system\" class=\"sec-card\" data-cat=\"system\" open><summary><span>System Hardware, Storage &amp; Network<span class=\"sum-sub\">" + r.Volumes.Count + " volume(s), " + r.Network.Count + " NIC(s)</span></span>" + Badge(diskRebootStatus) + "</summary><div class=\"sec-body\">");
             sb.AppendLine("<div class=\"kv-grid\"><div class=\"kv\"><small>CPU</small><strong>" + E(r.Cpu) + "</strong></div><div class=\"kv\"><small>Memory</small><strong>" + E(r.Memory) + "</strong></div><div class=\"kv\"><small>Uptime &amp; Pending Reboot</small><strong>" + r.UptimeDays + "d &middot; " + (r.PendingReboot ? ("Pending (" + E(r.PendingRebootReason) + ")") : "Clean") + "</strong></div><div class=\"kv\"><small>Last Patch</small><strong>" + E(r.LastPatch) + "</strong></div></div>");
             sb.AppendLine("<div class=\"sub-hdr\">Volumes &amp; Storage</div><table><thead><tr><th>Drive</th><th>Label</th><th>FS</th><th>Free / Total</th><th>Free %</th></tr></thead><tbody>");
             foreach (VolumeInfo v in r.Volumes) sb.AppendLine("<tr><td><strong>" + E(v.Drive) + "</strong></td><td>" + E(v.Label) + "</td><td>" + E(v.FileSystem) + "</td><td class=\"mono\">" + v.FreeGB + " GB / " + v.SizeGB + " GB</td><td class=\"mono\">" + v.FreePercent + "%</td></tr>");
@@ -1652,7 +1804,7 @@ namespace WinSercheck
             sb.AppendLine("</tbody></table></div></details>");
 
             // 2. Daily Health: 24h Event Logs (System & Application), Antivirus / EDR & Time Sync
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"health\" open><summary><span>Daily Health: 24h Event Logs, Antivirus / EDR &amp; Time Sync<span class=\"sum-sub\">" + critEvents + " critical, " + r.EventErrorCount24h + (r.EventScanCapped ? "+" : "") + " error (24h) &middot; " + E(r.AvSummary) + "</span></span>" + Badge(healthSecStatus) + "</summary><div class=\"sec-body\">");
+            sb.AppendLine("<details id=\"sec-health\" class=\"sec-card\" data-cat=\"health\" open><summary><span>Daily Health: 24h Event Logs, Antivirus / EDR &amp; Time Sync<span class=\"sum-sub\">" + critEvents + " critical, " + r.EventErrorCount24h + (r.EventScanCapped ? "+" : "") + " error (24h) &middot; " + E(r.AvSummary) + "</span></span>" + Badge(healthSecStatus) + "</summary><div class=\"sec-body\">");
             sb.AppendLine("<div class=\"kv-grid\"><div class=\"kv\"><small>Antivirus / EDR</small><strong>" + E(r.AvSummary) + "</strong></div><div class=\"kv\"><small>W32Time Service</small><strong>" + E(r.TimeServiceState) + "</strong></div><div class=\"kv\"><small>Time Sync Type</small><strong>" + E(r.TimeSyncType) + "</strong></div><div class=\"kv\"><small>NTP Server(s)</small><strong>" + E(r.NtpServer) + "</strong></div></div>");
 
             sb.AppendLine("<div class=\"sub-hdr\">Antivirus, EDR &amp; Microsoft Defender Status</div>");
@@ -1676,8 +1828,8 @@ namespace WinSercheck
             sb.AppendLine("</div></details>");
 
             // 3. Installed Vendor & System Software
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"vendor\" open><summary><span>Installed Vendor &amp; System Software<span class=\"sum-sub\">" + vendorApps + " vendor / " + r.InstalledSoftware.Count + " total</span></span>" + Badge(vendorApps > 0 ? "VENDOR" : "INFO") + "</summary><div class=\"sec-body\">");
-            if (r.InstalledSoftware.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:#64748b\">No installed software entries found.</p>");
+            sb.AppendLine("<details id=\"sec-software\" class=\"sec-card\" data-cat=\"vendor\" open><summary><span>Installed Vendor &amp; System Software<span class=\"sum-sub\">" + vendorApps + " vendor / " + r.InstalledSoftware.Count + " total</span></span>" + Badge(vendorApps > 0 ? "VENDOR" : "INFO") + "</summary><div class=\"sec-body\">");
+            if (r.InstalledSoftware.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:var(--muted)\">No installed software entries found.</p>");
             else
             {
                 sb.AppendLine("<table><thead><tr><th>Application Name</th><th>Version</th><th>Publisher</th><th>Arch</th><th>Installed</th><th>Install Location</th></tr></thead><tbody>");
@@ -1688,31 +1840,31 @@ namespace WinSercheck
             sb.AppendLine("</div></details>");
 
             // 4. Listening TCP / UDP Ports -> Process Map
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"vendor\" open><summary><span>Listening TCP / UDP Ports &rarr; Process Map<span class=\"sum-sub\">" + r.ListeningPorts.Count + " listener(s), " + vendorPorts + " vendor</span></span>" + Badge(vendorPorts > 0 ? "VENDOR" : "INFO") + "</summary><div class=\"sec-body\">");
+            sb.AppendLine("<details id=\"sec-ports\" class=\"sec-card\" data-cat=\"vendor\" open><summary><span>Listening TCP / UDP Ports &rarr; Process Map<span class=\"sum-sub\">" + r.ListeningPorts.Count + " listener(s), " + vendorPorts + " vendor</span></span>" + Badge(vendorPorts > 0 ? "VENDOR" : "INFO") + "</summary><div class=\"sec-body\">");
             sb.AppendLine("<table><thead><tr><th>Proto</th><th>Bind IP : Port</th><th>Process (PID)</th><th>Source</th><th>Executable Path</th></tr></thead><tbody>");
             foreach (ListeningPortItem p in r.ListeningPorts)
-                sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(p.Status) + "\" data-vendor=\"" + (p.IsVendorProcess ? "1" : "0") + "\"><td><strong>" + E(p.Protocol) + "</strong></td><td class=\"mono\"><strong>" + E(p.LocalAddress) + ":" + p.Port + "</strong></td><td class=\"mono\"><strong>" + E(p.ProcessName) + "</strong> (" + p.Pid + ")</td><td>" + (p.IsVendorProcess ? Badge("VENDOR") : "<span style='color:#64748b'>Windows OS</span>") + "</td><td class=\"mono\">" + E(p.ExecutablePath) + "</td></tr>");
+                sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(p.Status) + "\" data-vendor=\"" + (p.IsVendorProcess ? "1" : "0") + "\"><td><strong>" + E(p.Protocol) + "</strong></td><td class=\"mono\"><strong>" + E(p.LocalAddress) + ":" + p.Port + "</strong></td><td class=\"mono\"><strong>" + E(p.ProcessName) + "</strong> (" + p.Pid + ")</td><td>" + (p.IsVendorProcess ? Badge("VENDOR") : "<span style='color:var(--muted)'>Windows OS</span>") + "</td><td class=\"mono\">" + E(p.ExecutablePath) + "</td></tr>");
             sb.AppendLine("</tbody></table></div></details>");
 
             // 5. Vendor Services, Custom Service Accounts & Stopped Auto (Placed directly before Windows Roles & Features)
             string svcSt = stoppedSvc > 0 ? "FAIL" : (r.VendorAndAlertServices.Any(delegate(ServiceDetailItem x) { return x.Status == "WARN"; }) ? "WARN" : "INFO");
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"vendor\" open><summary><span>Vendor Services, Custom Service Accounts &amp; Stopped Auto<span class=\"sum-sub\">" + r.VendorAndAlertServices.Count + " item(s)</span></span>" + Badge(svcSt) + "</summary><div class=\"sec-body\">");
-            if (r.VendorAndAlertServices.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:#64748b\">No vendor services or stopped automatic services detected.</p>");
+            sb.AppendLine("<details id=\"sec-services\" class=\"sec-card\" data-cat=\"vendor\" open><summary><span>Vendor Services, Custom Service Accounts &amp; Stopped Auto<span class=\"sum-sub\">" + r.VendorAndAlertServices.Count + " item(s)</span></span>" + Badge(svcSt) + "</summary><div class=\"sec-body\">");
+            if (r.VendorAndAlertServices.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:var(--muted)\">No vendor services or stopped automatic services detected.</p>");
             else
             {
                 sb.AppendLine("<table><thead><tr><th>Display Name / Service</th><th>Type</th><th>Start / State</th><th>Run-As Account</th><th>Executable Path</th><th>Status</th></tr></thead><tbody>");
                 foreach (ServiceDetailItem s in r.VendorAndAlertServices)
                 {
                     bool iv = s.Category.StartsWith("Vendor") || s.Category.StartsWith("Custom");
-                    sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(s.Status) + "\" data-vendor=\"" + (iv ? "1" : "0") + "\"><td><strong>" + E(s.DisplayName) + "</strong><div class=\"mono\" style=\"color:#64748b\">" + E(s.ServiceName) + "</div></td><td>" + (iv ? Badge("VENDOR") : Badge("INFO")) + " <span style=\"font-size:11px\">" + E(s.Category) + "</span></td><td>" + E(s.StartMode) + " / <strong>" + E(s.State) + "</strong></td><td class=\"mono\">" + E(s.RunAs) + "</td><td class=\"mono\">" + E(s.BinaryPath) + "</td><td>" + Badge(s.Status) + "</td></tr>");
+                    sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(s.Status) + "\" data-vendor=\"" + (iv ? "1" : "0") + "\"><td><strong>" + E(s.DisplayName) + "</strong><div class=\"mono\" style=\"color:var(--muted)\">" + E(s.ServiceName) + "</div></td><td>" + (iv ? Badge("VENDOR") : Badge("INFO")) + " <span style=\"font-size:11px\">" + E(s.Category) + "</span></td><td>" + E(s.StartMode) + " / <strong>" + E(s.State) + "</strong></td><td class=\"mono\">" + E(s.RunAs) + "</td><td class=\"mono\">" + E(s.BinaryPath) + "</td><td>" + Badge(s.Status) + "</td></tr>");
                 }
                 sb.AppendLine("</tbody></table>");
             }
             sb.AppendLine("</div></details>");
 
             // 6a. Windows Roles & Features Installed (Directly after Vendor Services)
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"roles\"><summary><span>Windows Roles &amp; Features Installed<span class=\"sum-sub\">" + r.InstalledFeatures.Count + " installed role(s) &amp; feature(s)</span></span>" + Badge("PASS") + "</summary><div class=\"sec-body\">");
-            if (r.InstalledFeatures.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:#64748b\">No Win32_ServerFeature items returned.</p>");
+            sb.AppendLine("<details id=\"sec-roles\" class=\"sec-card\" data-cat=\"roles\"><summary><span>Windows Roles &amp; Features Installed<span class=\"sum-sub\">" + r.InstalledFeatures.Count + " installed role(s) &amp; feature(s)</span></span>" + Badge("PASS") + "</summary><div class=\"sec-body\">");
+            if (r.InstalledFeatures.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:var(--muted)\">No Win32_ServerFeature items returned.</p>");
             else
             {
                 sb.AppendLine("<table><thead><tr><th>Feature ID</th><th>Parent ID</th><th>Windows Role / Feature Name</th></tr></thead><tbody>");
@@ -1751,15 +1903,15 @@ namespace WinSercheck
             }
 
             // 7. Security Hardening Baseline
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"security\" open><summary><span>Security Hardening Baseline (" + passH + "/" + totalH + " Passed)</span>" + Badge(failH > 0 ? "FAIL" : warnH > 0 ? "WARN" : "PASS") + "</summary><div class=\"sec-body\"><table><thead><tr><th>Category</th><th>Control</th><th>Current Value</th><th>Recommended</th><th>Status</th></tr></thead><tbody>");
+            sb.AppendLine("<details id=\"sec-hardening\" class=\"sec-card\" data-cat=\"security\" open><summary><span>Security Hardening Baseline (" + passH + "/" + totalH + " Passed)</span>" + Badge(failH > 0 ? "FAIL" : warnH > 0 ? "WARN" : "PASS") + "</summary><div class=\"sec-body\"><table><thead><tr><th>Category</th><th>Control</th><th>Current Value</th><th>Recommended</th><th>Status</th></tr></thead><tbody>");
             foreach (HardeningCheck c in r.Hardening)
                 sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(c.Status) + "\" data-vendor=\"0\"><td><strong>" + E(c.Category) + "</strong></td><td>" + E(c.Control) + "</td><td class=\"mono\">" + E(c.Current) + "</td><td>" + E(c.Recommended) + "</td><td>" + Badge(c.Status) + "</td></tr>");
             sb.AppendLine("</tbody></table></div></details>");
 
             // 8. SSL Certificates & Custom Inbound Firewall Rules
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"security\" open><summary><span>SSL Certificates (" + r.Certificates.Count + ") &amp; Custom Inbound Firewall Rules (" + r.CustomFirewallRules.Count + ")</span>" + Badge(certStatus) + "</summary><div class=\"sec-body\">");
+            sb.AppendLine("<details id=\"sec-certs\" class=\"sec-card\" data-cat=\"security\" open><summary><span>SSL Certificates (" + r.Certificates.Count + ") &amp; Custom Inbound Firewall Rules (" + r.CustomFirewallRules.Count + ")</span>" + Badge(certStatus) + "</summary><div class=\"sec-body\">");
             sb.AppendLine("<div class=\"sub-hdr\">LocalMachine\\My SSL / Server Certificates</div>");
-            if (r.Certificates.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:#64748b\">No certificates in LocalMachine\\My.</p>");
+            if (r.Certificates.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:var(--muted)\">No certificates in LocalMachine\\My.</p>");
             else
             {
                 sb.AppendLine("<table><thead><tr><th>Subject</th><th>Friendly Name</th><th>Issuer</th><th>Expires</th><th>Days Left</th><th>Thumbprint</th><th>Status</th></tr></thead><tbody>");
@@ -1768,7 +1920,7 @@ namespace WinSercheck
                 sb.AppendLine("</tbody></table>");
             }
             sb.AppendLine("<div class=\"sub-hdr\">Custom Inbound Firewall Rules</div>");
-            if (r.CustomFirewallRules.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:#64748b\">No custom non-built-in inbound firewall rules found.</p>");
+            if (r.CustomFirewallRules.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:var(--muted)\">No custom non-built-in inbound firewall rules found.</p>");
             else
             {
                 sb.AppendLine("<table><thead><tr><th>Rule Name</th><th>Action</th><th>Proto</th><th>Ports</th><th>Program</th><th>Profiles</th><th>Status</th></tr></thead><tbody>");
@@ -1779,12 +1931,12 @@ namespace WinSercheck
             sb.AppendLine("</div></details>");
 
             // 9. Local Admins, Custom Shares & Env Vars
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"system\" open><summary><span>Local Admins (" + r.LocalAdmins.Count + "), Custom SMB Shares (" + r.Shares.Count + ") &amp; Environment Vars (" + r.EnvironmentVars.Count + ")</span>" + Badge("INFO") + "</summary><div class=\"sec-body\">");
+            sb.AppendLine("<details id=\"sec-admins\" class=\"sec-card\" data-cat=\"system\" open><summary><span>Local Admins (" + r.LocalAdmins.Count + "), Custom SMB Shares (" + r.Shares.Count + ") &amp; Environment Vars (" + r.EnvironmentVars.Count + ")</span>" + Badge("INFO") + "</summary><div class=\"sec-body\">");
             sb.AppendLine("<div class=\"sub-hdr\">Local Administrators Group</div><table><thead><tr><th>Account</th><th>Type</th><th>Scope</th><th>Status</th></tr></thead><tbody>");
             foreach (LocalAdminMember a in r.LocalAdmins)
                 sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(a.Status) + "\" data-vendor=\"1\"><td class=\"mono\"><strong>" + E(a.Account) + "</strong></td><td>" + E(a.AccountType) + "</td><td>" + E(a.DomainOrScope) + "</td><td>" + Badge(a.Status) + "</td></tr>");
             sb.AppendLine("</tbody></table><div class=\"sub-hdr\">Custom SMB Shares</div>");
-            if (r.Shares.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:#64748b\">No custom SMB shares.</p>");
+            if (r.Shares.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:var(--muted)\">No custom SMB shares.</p>");
             else
             {
                 sb.AppendLine("<table><thead><tr><th>Share</th><th>Path</th><th>Description</th></tr></thead><tbody>");
@@ -1792,7 +1944,7 @@ namespace WinSercheck
                 sb.AppendLine("</tbody></table>");
             }
             sb.AppendLine("<div class=\"sub-hdr\">Custom System Environment Variables &amp; Vendor PATH</div>");
-            if (r.EnvironmentVars.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:#64748b\">No custom system variables.</p>");
+            if (r.EnvironmentVars.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:var(--muted)\">No custom system variables.</p>");
             else
             {
                 sb.AppendLine("<table><thead><tr><th>Type</th><th>Name</th><th>Value</th></tr></thead><tbody>");
@@ -1802,21 +1954,21 @@ namespace WinSercheck
             sb.AppendLine("</div></details>");
 
             // 10. Registry, Tasks & Hosts
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"ops\"><summary><span>Registry &amp; Startup</span>" + Badge(r.PendingReboot ? "WARN" : "PASS") + "</summary><div class=\"sec-body\"><table><thead><tr><th>Setting</th><th>Value</th><th>Status</th></tr></thead><tbody>");
+            sb.AppendLine("<details id=\"sec-registry\" class=\"sec-card\" data-cat=\"ops\"><summary><span>Registry &amp; Startup</span>" + Badge(r.PendingReboot ? "WARN" : "PASS") + "</summary><div class=\"sec-body\"><table><thead><tr><th>Setting</th><th>Value</th><th>Status</th></tr></thead><tbody>");
             foreach (RegistryItem reg in r.Registry) sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(reg.Status) + "\" data-vendor=\"1\"><td>" + E(reg.Setting) + "</td><td class=\"mono\">" + E(reg.Value) + "</td><td>" + Badge(reg.Status) + "</td></tr>");
             sb.AppendLine("</tbody></table></div></details>");
 
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"ops\" open><summary><span>Task Scheduler (Custom Tasks: " + r.Tasks.Count + ")</span>" + Badge(failedTasks > 0 ? "FAIL" : "PASS") + "</summary><div class=\"sec-body\">");
-            if (r.Tasks.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:#64748b\">No custom non-Microsoft scheduled tasks found.</p>");
+            sb.AppendLine("<details id=\"sec-tasks\" class=\"sec-card\" data-cat=\"ops\" open><summary><span>Task Scheduler (Custom Tasks: " + r.Tasks.Count + ")</span>" + Badge(failedTasks > 0 ? "FAIL" : "PASS") + "</summary><div class=\"sec-body\">");
+            if (r.Tasks.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:var(--muted)\">No custom non-Microsoft scheduled tasks found.</p>");
             else
             {
                 sb.AppendLine("<table><thead><tr><th>Task</th><th>Run As</th><th>Action</th><th>Last Run</th><th>Result</th><th>Status</th></tr></thead><tbody>");
-                foreach (ScheduledTaskItem t in r.Tasks) sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(t.Status) + "\" data-vendor=\"1\"><td><strong>" + E(t.Name) + "</strong><div class=\"mono\" style=\"color:#64748b\">" + E(t.Path) + "</div></td><td class=\"mono\">" + E(t.RunAs) + "</td><td class=\"mono\">" + E(t.Action) + "</td><td>" + E(t.LastRun) + "</td><td class=\"mono\">" + E(t.ResultHex) + "</td><td>" + Badge(t.Status) + "</td></tr>");
+                foreach (ScheduledTaskItem t in r.Tasks) sb.AppendLine("<tr class=\"filter-row\" data-status=\"" + E(t.Status) + "\" data-vendor=\"1\"><td><strong>" + E(t.Name) + "</strong><div class=\"mono\" style=\"color:var(--muted)\">" + E(t.Path) + "</div></td><td class=\"mono\">" + E(t.RunAs) + "</td><td class=\"mono\">" + E(t.Action) + "</td><td>" + E(t.LastRun) + "</td><td class=\"mono\">" + E(t.ResultHex) + "</td><td>" + Badge(t.Status) + "</td></tr>");
                 sb.AppendLine("</tbody></table>");
             }
             sb.AppendLine("</div></details>");
 
-            sb.AppendLine("<details class=\"sec-card\" data-cat=\"ops\" open><summary><span>Local Hosts Table (etc\\hosts: " + r.Hosts.Count + " active)</span>" + Badge(r.Hosts.Count > 0 ? "INFO" : "PASS") + "</summary><div class=\"sec-body\">");
+            sb.AppendLine("<details id=\"sec-hosts\" class=\"sec-card\" data-cat=\"ops\" open><summary><span>Local Hosts Table (etc\\hosts: " + r.Hosts.Count + " active)</span>" + Badge(r.Hosts.Count > 0 ? "INFO" : "PASS") + "</summary><div class=\"sec-body\">");
             if (r.Hosts.Count == 0) sb.AppendLine("<p style=\"font-size:12px;color:#047857\">Clean (no custom entries in drivers\\etc\\hosts).</p>");
             else
             {
@@ -1824,9 +1976,8 @@ namespace WinSercheck
                 foreach (HostsEntry h in r.Hosts) sb.AppendLine("<tr class=\"filter-row\" data-status=\"INFO\" data-vendor=\"1\"><td class=\"mono\"><strong>" + E(h.IpAddress) + "</strong></td><td class=\"mono\">" + E(h.Hostnames) + "</td><td>" + E(h.Comment) + "</td></tr>");
                 sb.AppendLine("</tbody></table>");
             }
-            sb.AppendLine("</div></details></main>");
+            sb.AppendLine("</div></details></main></div>");
 
-            // Embed JSON snapshot safely inside <script type="application/json"> so 1 HTML file holds both HTML + JSON!
             string safeEmbeddedJson = rawJson.Replace("</script>", "<\\/script>");
             sb.AppendLine("<script id=\"embedded-snapshot\" type=\"application/json\">" + safeEmbeddedJson + "</script>");
             sb.AppendLine("<script>");
@@ -1834,7 +1985,10 @@ namespace WinSercheck
             sb.AppendLine("function setFilter(b){curFilter=b.getAttribute('data-f');var ps=document.querySelectorAll('.pill');for(var i=0;i<ps.length;i++)ps[i].classList.toggle('active',ps[i]===b);applyFilters();}");
             sb.AppendLine("function setCategory(b){curCat=b.getAttribute('data-cat');var cs=document.querySelectorAll('.cat-pill');for(var i=0;i<cs.length;i++)cs[i].classList.toggle('active',cs[i]===b);var sc=document.querySelectorAll('.sec-card');for(var j=0;j<sc.length;j++)sc[j].style.display=(curCat==='ALL'||sc[j].getAttribute('data-cat')===curCat)?'':'none';}");
             sb.AppendLine("function applyFilters(){var q=(document.getElementById('q').value||'').toLowerCase();var rs=document.querySelectorAll('.filter-row');for(var i=0;i<rs.length;i++){var r=rs[i],st=(r.getAttribute('data-status')||'').toUpperCase(),iv=r.getAttribute('data-vendor')==='1',txt=r.textContent.toLowerCase();var ok=curFilter==='ALL'||(curFilter==='VENDOR'?iv:st===curFilter);r.style.display=((!q||txt.indexOf(q)>=0)&&ok)?'':'none';}}");
+            sb.AppendLine("function filterNav(){var q=(document.getElementById('navq').value||'').toLowerCase();var ns=document.querySelectorAll('.nav-item');for(var i=0;i<ns.length;i++){ns[i].style.display=(!q||ns[i].textContent.toLowerCase().indexOf(q)>=0)?'flex':'none';}}");
+            sb.AppendLine("function jumpTo(id){var el=document.getElementById(id);if(!el)return;el.style.display='';el.open=true;el.scrollIntoView({behavior:'smooth',block:'start'});}");
             sb.AppendLine("function toggleAll(o){var ds=document.querySelectorAll('details');for(var i=0;i<ds.length;i++)ds[i].open=o;}");
+            sb.AppendLine("function toggleTheme(){document.body.classList.toggle('dark');}");
             sb.AppendLine("function downloadJson(){var raw=document.getElementById('embedded-snapshot').textContent;var obj=JSON.parse(raw);var blob=new Blob([JSON.stringify(obj,null,2)],{type:'application/json'});var a=document.createElement('a');a.href=URL.createObjectURL(blob);a.download='" + E(r.Hostname.Split('.')[0]) + "_winsercheck.json';document.body.appendChild(a);a.click();a.remove();}");
             sb.AppendLine("</script></body></html>");
 
