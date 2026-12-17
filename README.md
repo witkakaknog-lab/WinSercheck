@@ -1,6 +1,8 @@
 # WinSercheck
 
-> **Status:** `v0.1-dev` (In Development) — Actively looking for sysadmin testing and feedback across Windows Server 2016 / 2019 / 2022 / 2025 environments.
+[[https://img.shields.io/badge/Download-WinSercheck.exe_(v0.2.0--dev]-2563eb?style=for-the-badge&logo=windows)](https://github.com/witkakaknog-lab/WinSercheck/releases/download/v0.2.0-dev/WinSercheck.exe) [[https://img.shields.io/badge/Live_Demo-Sample_Report-10b981?style=for-the-badge]](https://witkakaknog-lab.github.io/WinSercheck/sample_report.html) [[https://img.shields.io/badge/GitHub-Releases_%26_SHA256-334155?style=for-the-badge&logo=github]](https://github.com/witkakaknog-lab/WinSercheck/releases)
+
+> **Status:** `v0.2-dev` (In Development) - Actively looking for sysadmin testing and feedback across Windows Server 2016 / 2019 / 2022 / 2025 environments.
 
 A lightweight, **read-only**, **zero-PowerShell** Windows Server inspection tool built in a single C# source file. It generates one self-contained offline HTML report (with embedded JSON) to speed up **troubleshooting**, **daily health checks**, and **pre-migration audits**—especially on servers running third-party vendor applications.
 
