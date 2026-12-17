@@ -1,0 +1,21 @@
+# Compiled binaries & build artifacts
+*.exe
+*.dll
+*.pdb
+bin/
+obj/
+.vs/
+
+# Generated server reports (prevent accidentally committing real server data!)
+*_winsercheck_*.html
+*_winsercheck_*.json
+*.html
+*.json
+
+# Keep the sanitized demo report tracked
+!docs/sample_report.html
+
+# OS / Editor junk
+Thumbs.db
+.DS_Store
+*.user
