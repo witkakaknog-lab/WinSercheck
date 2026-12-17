@@ -36,15 +36,19 @@ A lightweight, **read-only**, **zero-PowerShell** Windows Server inspection tool
 
 ---
 
-## Quick Start (Build & Run in 10 Seconds)
+## Quick Start
 
-1. Download or clone this repository on any Windows 10/11 or Windows Server machine.
-2. Double-click **`Build.cmd`** (or run it in Command Prompt). It uses Windows' built-in `.NET Framework 4.x` `csc.exe` to build `WinSercheck.exe` (~100 KB).
-3. Copy **only** `WinSercheck.exe` to the target Windows Server and run it from an **elevated Command Prompt (Run as Administrator)**:
+### Option 1: Direct Download (Fastest - No Build Required)
+1. Download **`WinSercheck.exe`** from the [Releases page](https://github.com/witkakaknog-lab/WinSercheck/releases) (compiled automatically via GitHub Actions, with `SHA256SUMS.txt` included).
+2. Copy `WinSercheck.exe` to your Windows Server and run it from an **elevated Command Prompt (Run as Administrator)**:
 
 ```cmd
 WinSercheck.exe
 ```
+
+### Option 2: Build From Source (Inspect & Compile Yourself)
+1. Download or clone this repository on any Windows 10/11 or Windows Server machine.
+2. Double-click **`Build.cmd`** to compile `WinSercheck.exe` (~100 KB) locally using Windows built-in `.NET Framework 4.x` `csc.exe`.
 
 ### Optional CLI Flags
 
