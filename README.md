@@ -1,6 +1,13 @@
 # WinSercheck
 
-[[https://img.shields.io/badge/Download-WinSercheck.exe_(v0.2.0--dev]-2563eb?style=for-the-badge&logo=windows)](https://github.com/witkakaknog-lab/WinSercheck/releases/download/v0.2.0-dev/WinSercheck.exe) [[https://img.shields.io/badge/Live_Demo-Sample_Report-10b981?style=for-the-badge]](https://witkakaknog-lab.github.io/WinSercheck/sample_report.html) [[https://img.shields.io/badge/GitHub-Releases_%26_SHA256-334155?style=for-the-badge&logo=github]](https://github.com/witkakaknog-lab/WinSercheck/releases)
+<p>
+  <a href="https://github.com/witkakaknog-lab/WinSercheck/releases/download/v0.2.0-dev/WinSercheck.exe"><img src="https://img.shields.io/badge/Download-WinSercheck.exe_(v0.2.0--dev)-2563eb?style=for-the-badge&logo=windows" alt="Download WinSercheck.exe"></a>
+  <a href="https://witkakaknog-lab.github.io/WinSercheck/sample_report.html"><img src="https://img.shields.io/badge/Live_Demo-Sample_Report-10b981?style=for-the-badge" alt="Live Sample Report"></a>
+  <a href="https://github.com/witkakaknog-lab/WinSercheck/releases"><img src="https://img.shields.io/badge/GitHub-Releases_%26_SHA256-334155?style=for-the-badge&logo=github" alt="Releases"></a>
+</p>
+
+> **Status:** `v0.2-dev` (In Development) — Actively looking for sysadmin testing and feedback across Windows Server 2016 / 2019 / 2022 / 2025 environments.
+*(Note: Because `WinSercheck.exe` is an unsigned open-source binary, Edge/SmartScreen may warn it isn't commonly downloaded—click **Keep** or download `WinSercheck_Source.zip` and run `Build.cmd` to compile locally.)*
 
 > **Status:** `v0.2-dev` (In Development) - Actively looking for sysadmin testing and feedback across Windows Server 2016 / 2019 / 2022 / 2025 environments.
 
