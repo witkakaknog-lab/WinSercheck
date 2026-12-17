@@ -91,6 +91,7 @@ jobs:
             IS_PRE="--prerelease"
           fi
           gh release create "$TAG" dist/WinSercheck.exe dist/WinSercheck_Source.zip dist/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
             --title "WinSercheck $TAG" \
             --generate-notes \
             $IS_PRE
