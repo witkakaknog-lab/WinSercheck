@@ -1,10 +1,10 @@
 # WinSercheck
 
-&lt;p&gt;
-  &lt;a href=&quot;https://github.com/witkakaknog-lab/WinSercheck/releases/download/v0.3.0-dev/WinSercheck.exe&quot;&gt;&lt;img src=&quot;https://img.shields.io/badge/Download-WinSercheck.exe_(v0.3.0--dev)-2563eb?style=for-the-badge&amp;logo=windows&quot; alt=&quot;Download WinSercheck.exe&quot;&gt;&lt;/a&gt;
-  &lt;a href=&quot;https://witkakaknog-lab.github.io/WinSercheck/sample_report.html&quot;&gt;&lt;img src=&quot;https://img.shields.io/badge/Live_Demo-Sample_Report-10b981?style=for-the-badge&quot; alt=&quot;Live Sample Report&quot;&gt;&lt;/a&gt;
-  &lt;a href=&quot;https://github.com/witkakaknog-lab/WinSercheck/releases&quot;&gt;&lt;img src=&quot;https://img.shields.io/badge/GitHub-Releases_%26_SHA256-334155?style=for-the-badge&amp;logo=github&quot; alt=&quot;Releases&quot;&gt;&lt;/a&gt;
-&lt;/p&gt;
+<p>
+  <a href="https://github.com/witkakaknog-lab/WinSercheck/releases/download/v0.3.0-dev/WinSercheck.exe"><img src="https://img.shields.io/badge/Download-WinSercheck.exe_(v0.3.0--dev)-2563eb?style=for-the-badge&logo=windows" alt="Download WinSercheck.exe"></a>
+  <a href="https://witkakaknog-lab.github.io/WinSercheck/sample_report.html"><img src="https://img.shields.io/badge/Live_Demo-Sample_Report-10b981?style=for-the-badge" alt="Live Sample Report"></a>
+  <a href="https://github.com/witkakaknog-lab/WinSercheck/releases"><img src="https://img.shields.io/badge/GitHub-Releases_%26_SHA256-334155?style=for-the-badge&logo=github" alt="Releases"></a>
+</p>
 
 > **Status:** `v0.3-dev` (In Development) — Actively looking for sysadmin testing and feedback across Windows Server 2016 / 2019 / 2022 / 2025 environments. *(Note: Because `WinSercheck.exe` is an unsigned open-source binary, Edge/SmartScreen may warn it isn't commonly downloaded—click **Keep**, or download `WinSercheck_Source.zip` and run `Build.cmd` to compile locally.)*
 
@@ -114,7 +114,7 @@ SQL-SRV01.corp.local
 
 Preview the live sanitized demo report directly in your browser (search bar, status filters, sticky sidebar, Light/Dark mode, and **Export JSON**):
 
-👉 **[Open Live Sample Report](https://witkakaknog-lab.github.io/WinSercheck/sample_report.html)** *(source file: [docs/sample\_report.html](https://www.google.com/search?q=docs%2Fsample_report.html))*
+👉 **[Open Live Sample Report](https://witkakaknog-lab.github.io/WinSercheck/sample_report.html)** *(source file: [`docs/sample_report.html`](docs/sample_report.html))*
 
 ---
 
@@ -140,4 +140,4 @@ Found a bug, false positive, or missing Windows role/AV agent? Please open an **
 
 ## License
 
-Released under the [MIT License](https://www.google.com/search?q=LICENSE). Provided as-is without warranty—always test in a lab or non-production server first.
+Released under the [MIT License](LICENSE). Provided as-is without warranty—always test in a lab or non-production server first.
