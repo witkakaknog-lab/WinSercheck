@@ -19,9 +19,9 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("WinSercheck")]
 [assembly: AssemblyProduct("WinSercheck - Windows Server Config & Health Checker (In Development)")]
-[assembly: AssemblyVersion("0.2.0.0")]
-[assembly: AssemblyFileVersion("0.2.0.0")]
-[assembly: AssemblyInformationalVersion("0.2.0-dev")]
+[assembly: AssemblyVersion("0.3.0.0")]
+[assembly: AssemblyFileVersion("0.3.0.0")]
+[assembly: AssemblyInformationalVersion("0.3.0-dev")]
 
 namespace WinSercheck
 {
@@ -30,7 +30,9 @@ namespace WinSercheck
     // =========================================================================
     public sealed class ServerReport
     {
-        public string ReportVersion = "0.2.0-dev (In Development)";
+        public string ReportVersion = "0.3.0-dev (In Development)";
+        public string ScanMode = "Local";
+        public List<string> ScanNotes = new List<string>();
         public string Hostname = Environment.MachineName;
         public string Domain = "";
         public string OsName = "";
@@ -99,6 +101,97 @@ namespace WinSercheck
     public sealed class HostsEntry { public string IpAddress = ""; public string Hostnames = ""; public string Comment = ""; }
     internal sealed class ProcInfo { public string Name = ""; public string Path = ""; }
 
+    internal sealed class TargetSession : IDisposable
+    {
+        public string TargetHost = "";
+        public bool IsRemote;
+        public string ShortMachineName = Environment.MachineName;
+        public string WindowsDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        public ManagementScope Cimv2Scope;
+        public RegistryKey HklmBase;
+        public bool HklmAvailable;
+        private bool _hklmAttempted;
+        public List<string> Notes = new List<string>();
+
+        public TargetSession(string target)
+        {
+            string t = (target ?? "").Trim();
+            if (t.Length > 0 && !string.Equals(t, ".", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(t, "localhost", StringComparison.OrdinalIgnoreCase) &&
+                !string.Equals(t, Environment.MachineName, StringComparison.OrdinalIgnoreCase))
+            {
+                IsRemote = true;
+                TargetHost = t;
+                ShortMachineName = t.Split('.')[0];
+                WindowsDir = @"C:\Windows";
+            }
+        }
+
+        public ManagementScope GetScope(string wmiNamespace, bool packetPrivacy)
+        {
+            string path = IsRemote ? (@"\\" + TargetHost + @"\" + wmiNamespace) : (@"\\.\" + wmiNamespace);
+            if (!IsRemote && !packetPrivacy) return new ManagementScope(path);
+            var opt = new ConnectionOptions();
+            opt.Impersonation = ImpersonationLevel.Impersonate;
+            opt.Authentication = packetPrivacy ? AuthenticationLevel.PacketPrivacy : AuthenticationLevel.Default;
+            opt.Timeout = TimeSpan.FromSeconds(15);
+            return new ManagementScope(path, opt);
+        }
+
+        public void ConnectPrimary()
+        {
+            Cimv2Scope = GetScope(@"root\cimv2", false);
+            Cimv2Scope.Connect();
+        }
+
+        public ManagementObjectSearcher QueryWmi(string wql)
+        {
+            return new ManagementObjectSearcher(Cimv2Scope, new ObjectQuery(wql));
+        }
+
+        public RegistryKey OpenHklmSubKey(string subPath)
+        {
+            EnsureHklm();
+            if (!HklmAvailable || HklmBase == null) return null;
+            try { return HklmBase.OpenSubKey(subPath); }
+            catch { return null; }
+        }
+
+        public void EnsureHklm()
+        {
+            if (_hklmAttempted) return;
+            _hklmAttempted = true;
+            try
+            {
+                HklmBase = IsRemote
+                    ? RegistryKey.OpenRemoteBaseKey(RegistryHive.LocalMachine, TargetHost, RegistryView.Registry64)
+                    : RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64);
+                HklmAvailable = (HklmBase != null);
+            }
+            catch (Exception ex)
+            {
+                HklmAvailable = false;
+                if (IsRemote)
+                    AddNote("Remote Registry unavailable on " + TargetHost + " (" + ex.Message + "). Ensure RemoteRegistry service is enabled and TCP 445 is open; registry-based software, firewall, and hardening checks were skipped.");
+            }
+        }
+
+        public void AddNote(string note)
+        {
+            if (string.IsNullOrWhiteSpace(note)) return;
+            if (!Notes.Contains(note)) Notes.Add(note);
+        }
+
+        public void Dispose()
+        {
+            if (HklmBase != null)
+            {
+                try { HklmBase.Dispose(); } catch { }
+                HklmBase = null;
+            }
+        }
+    }
+
     // =========================================================================
     // MAIN PROGRAM & ALL NATIVE COLLECTORS IN ONE SELF-CONTAINED FILE
     // =========================================================================
@@ -165,57 +258,155 @@ namespace WinSercheck
             new string[] { "WazuhSvc", "Wazuh Agent" }
         };
 
+        private static TargetSession _ctx;
+
         public static int Main(string[] args)
         {
             string outputDir = Directory.GetCurrentDirectory();
             bool separateJson = false;
+            var targets = new List<string>();
+            var seenTargets = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
             for (int i = 0; i < args.Length; i++)
             {
-                if (Eq(args[i], "--out") && i + 1 < args.Length) outputDir = args[++i];
-                else if (Eq(args[i], "--json")) separateJson = true;
+                string a = args[i];
+                if (Eq(a, "--help") || Eq(a, "-h") || Eq(a, "/?"))
+                {
+                    PrintUsage();
+                    return 0;
+                }
+                else if (Eq(a, "--out") && i + 1 < args.Length) outputDir = args[++i];
+                else if (Eq(a, "--json")) separateJson = true;
+                else if ((Eq(a, "--target") || Eq(a, "-t")) && i + 1 < args.Length)
+                {
+                    AddTargetsFromString(args[++i], targets, seenTargets);
+                }
+                else if (Eq(a, "--targets-file") && i + 1 < args.Length)
+                {
+                    string tf = args[++i];
+                    if (!File.Exists(tf))
+                    {
+                        Console.Error.WriteLine("[ERROR] Targets file not found: " + tf);
+                        return 1;
+                    }
+                    foreach (string line in File.ReadAllLines(tf))
+                    {
+                        string clean = line.Trim();
+                        if (clean.Length == 0 || clean.StartsWith("#")) continue;
+                        AddTargetsFromString(clean, targets, seenTargets);
+                    }
+                }
             }
+
+            if (targets.Count == 0) targets.Add("");
 
             Directory.CreateDirectory(outputDir);
-            Console.WriteLine("Running WinSercheck [v0.2-dev | In Development] (native mode - zero PowerShell)...");
+            Console.WriteLine("Running WinSercheck [v0.3-dev | In Development] (native mode - zero PowerShell)...");
 
-            var report = new ServerReport();
-            CollectCore(report);
-            CollectDailyHealthAndAv(report);
-            var features = DetectFeatures(report);
-            CollectVendorAndApps(report);
-            CollectSecurityAndRegistry(report, features);
-            CollectScheduledTasks(report);
-            CollectHostsFile(report);
-            CollectRoleModules(report, features);
-            EvaluateFindings(report);
-
-            var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
-            string jsonText = serializer.Serialize(report);
-
-            string safeHost = report.Hostname.Split('.')[0];
-            string stamp = DateTime.Now.ToString("yyyyMMdd_HHmm");
-            string htmlPath = Path.Combine(outputDir, safeHost + "_winsercheck_" + stamp + ".html");
-
-            File.WriteAllText(htmlPath, BuildHtml(report, jsonText), Encoding.UTF8);
-            Console.WriteLine("[OK] Combined HTML+JSON report written: " + htmlPath);
-
-            if (separateJson)
+            int okCount = 0;
+            int failCount = 0;
+            for (int i = 0; i < targets.Count; i++)
             {
-                string jsonPath = Path.Combine(outputDir, safeHost + "_winsercheck_" + stamp + ".json");
-                File.WriteAllText(jsonPath, jsonText, Encoding.UTF8);
-                Console.WriteLine("[OK] Separate JSON file written:        " + jsonPath);
+                if (targets.Count > 1)
+                    Console.WriteLine(string.Format("[{0}/{1}] Target: {2}", i + 1, targets.Count, targets[i].Length == 0 ? Environment.MachineName : targets[i]));
+                if (RunScanForTarget(targets[i], outputDir, separateJson)) okCount++;
+                else failCount++;
             }
 
-            int critF = report.Findings.Count(delegate(FindingItem f) { return f.Severity == "FAIL"; });
-            int warnF = report.Findings.Count(delegate(FindingItem f) { return f.Severity == "WARN"; });
-            int vendorApps = report.InstalledSoftware.Count(delegate(InstalledSoftwareItem a) { return a.IsThirdParty; });
-            int vendorSvcs = report.VendorAndAlertServices.Count(delegate(ServiceDetailItem s) { return s.Category.StartsWith("Vendor"); });
+            if (targets.Count > 1)
+                Console.WriteLine(string.Format("Batch complete: {0}/{1} succeeded, {2} failed.", okCount, targets.Count, failCount));
 
-            Console.WriteLine(string.Format(
-                "Summary: {0} | Health: {1}/100 ({2} Crit, {3} Warn) | 24h Events: {4} Crit/{5} Err | AV: {6} | Vendor Apps: {7} | Vendor Svcs: {8}",
-                report.Hostname, report.HealthScore, critF, warnF, report.EventCriticalCount24h, report.EventErrorCount24h, report.AvSummary, vendorApps, vendorSvcs));
-            return 0;
+            return failCount == 0 ? 0 : 1;
+        }
+
+        private static void PrintUsage()
+        {
+            Console.WriteLine("WinSercheck v0.3-dev (In Development) - Zero-PowerShell Windows Server Health & Config Checker");
+            Console.WriteLine("Usage:");
+            Console.WriteLine("  WinSercheck.exe                                        Local scan (default, zero input)");
+            Console.WriteLine("  WinSercheck.exe --target SRV01,SRV02                   Agentless remote scan via WMI/RPC");
+            Console.WriteLine("  WinSercheck.exe --targets-file servers.txt             Scan hosts listed one per line");
+            Console.WriteLine("  WinSercheck.exe --out C:\\Reports --json                Custom output folder + standalone JSON");
+        }
+
+        private static void AddTargetsFromString(string raw, List<string> targets, HashSet<string> seen)
+        {
+            if (string.IsNullOrWhiteSpace(raw)) return;
+            foreach (string part in raw.Split(new char[] { ',', ';' }, StringSplitOptions.RemoveEmptyEntries))
+            {
+                string host = part.Trim();
+                if (host.Length > 0 && seen.Add(host)) targets.Add(host);
+            }
+        }
+
+        private static bool RunScanForTarget(string targetHost, string outputDir, bool separateJson)
+        {
+            using (_ctx = new TargetSession(targetHost))
+            {
+                var report = new ServerReport();
+                if (_ctx.IsRemote)
+                {
+                    report.Hostname = _ctx.TargetHost;
+                    report.ScanMode = "Remote (Agentless via WMI/RPC from " + Environment.MachineName + ")";
+                    Console.WriteLine("Connecting to remote server " + _ctx.TargetHost + " via WMI/DCOM...");
+                }
+                else
+                {
+                    report.ScanMode = "Local";
+                }
+
+                try
+                {
+                    _ctx.ConnectPrimary();
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine("[ERROR] Cannot connect to " + (_ctx.IsRemote ? _ctx.TargetHost : Environment.MachineName) + " via WMI/DCOM: " + ex.Message);
+                    if (_ctx.IsRemote)
+                        Console.Error.WriteLine("        Verify admin credentials, DNS/network reachability, and firewall rules (TCP 135 + dynamic RPC ports).");
+                    return false;
+                }
+
+                _ctx.EnsureHklm();
+
+                CollectCore(report);
+                CollectDailyHealthAndAv(report);
+                var features = DetectFeatures(report);
+                CollectVendorAndApps(report);
+                CollectSecurityAndRegistry(report, features);
+                CollectScheduledTasks(report);
+                CollectHostsFile(report);
+                CollectRoleModules(report, features);
+                report.ScanNotes = new List<string>(_ctx.Notes);
+                EvaluateFindings(report);
+
+                var serializer = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
+                string jsonText = serializer.Serialize(report);
+
+                string safeHost = SanitizeFileName(report.Hostname.Split('.')[0]);
+                string stamp = DateTime.Now.ToString("yyyyMMdd_HHmm");
+                string htmlPath = Path.Combine(outputDir, safeHost + "_winsercheck_" + stamp + ".html");
+
+                File.WriteAllText(htmlPath, BuildHtml(report, jsonText), Encoding.UTF8);
+                Console.WriteLine("[OK] Combined HTML+JSON report written: " + htmlPath);
+
+                if (separateJson)
+                {
+                    string jsonPath = Path.Combine(outputDir, safeHost + "_winsercheck_" + stamp + ".json");
+                    File.WriteAllText(jsonPath, jsonText, Encoding.UTF8);
+                    Console.WriteLine("[OK] Separate JSON file written:        " + jsonPath);
+                }
+
+                int critF = report.Findings.Count(delegate(FindingItem f) { return f.Severity == "FAIL"; });
+                int warnF = report.Findings.Count(delegate(FindingItem f) { return f.Severity == "WARN"; });
+                int vendorApps = report.InstalledSoftware.Count(delegate(InstalledSoftwareItem a) { return a.IsThirdParty; });
+                int vendorSvcs = report.VendorAndAlertServices.Count(delegate(ServiceDetailItem s) { return s.Category.StartsWith("Vendor"); });
+
+                Console.WriteLine(string.Format(
+                    "Summary: {0} | Health: {1}/100 ({2} Crit, {3} Warn) | 24h Events: {4} Crit/{5} Err | AV: {6} | Vendor Apps: {7} | Vendor Svcs: {8}",
+                    report.Hostname, report.HealthScore, critF, warnF, report.EventCriticalCount24h, report.EventErrorCount24h, report.AvSummary, vendorApps, vendorSvcs));
+                return true;
+            }
         }
 
         // =====================================================================
@@ -225,12 +416,14 @@ namespace WinSercheck
         {
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT Caption, BuildNumber, LastBootUpTime, TotalVisibleMemorySize, FreePhysicalMemory FROM Win32_OperatingSystem"))
+                using (var s = _ctx.QueryWmi("SELECT Caption, BuildNumber, LastBootUpTime, TotalVisibleMemorySize, FreePhysicalMemory, WindowsDirectory FROM Win32_OperatingSystem"))
                 {
                     foreach (ManagementObject o in s.Get())
                     {
                         report.OsName = Str(o["Caption"], "Windows Server");
                         report.OsBuild = Str(o["BuildNumber"]);
+                        string wd = Str(SafeWmi(o, "WindowsDirectory"));
+                        if (wd.Length > 0) _ctx.WindowsDir = wd;
                         string bootRaw = Str(o["LastBootUpTime"]);
                         if (bootRaw.Length > 0)
                         {
@@ -252,13 +445,14 @@ namespace WinSercheck
 
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT Domain, Name, PartOfDomain FROM Win32_ComputerSystem"))
+                using (var s = _ctx.QueryWmi("SELECT Domain, Name, PartOfDomain FROM Win32_ComputerSystem"))
                 {
                     foreach (ManagementObject o in s.Get())
                     {
                         bool inDom = ToBool(o["PartOfDomain"]);
-                        report.Domain = Str(o["Domain"], Environment.UserDomainName);
-                        string name = Str(o["Name"], Environment.MachineName);
+                        report.Domain = Str(o["Domain"], _ctx.IsRemote ? "" : Environment.UserDomainName);
+                        string name = Str(o["Name"], _ctx.ShortMachineName);
+                        if (name.Length > 0) _ctx.ShortMachineName = name;
                         report.Hostname = (inDom && report.Domain.Length > 0) ? (name + "." + report.Domain) : name;
                     }
                 }
@@ -267,7 +461,7 @@ namespace WinSercheck
 
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT Name, NumberOfLogicalProcessors FROM Win32_Processor"))
+                using (var s = _ctx.QueryWmi("SELECT Name, NumberOfLogicalProcessors FROM Win32_Processor"))
                 {
                     int logical = 0;
                     string cpu = "";
@@ -283,7 +477,7 @@ namespace WinSercheck
 
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT HotFixID, InstalledOn FROM Win32_QuickFixEngineering"))
+                using (var s = _ctx.QueryWmi("SELECT HotFixID, InstalledOn FROM Win32_QuickFixEngineering"))
                 {
                     DateTime latest = DateTime.MinValue;
                     string latestId = "";
@@ -310,7 +504,7 @@ namespace WinSercheck
 
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT DeviceID, VolumeName, FileSystem, Size, FreeSpace FROM Win32_LogicalDisk WHERE DriveType = 3"))
+                using (var s = _ctx.QueryWmi("SELECT DeviceID, VolumeName, FileSystem, Size, FreeSpace FROM Win32_LogicalDisk WHERE DriveType = 3"))
                 {
                     foreach (ManagementObject o in s.Get())
                     {
@@ -325,7 +519,7 @@ namespace WinSercheck
 
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT Description, IPAddress, DefaultIPGateway, DNSServerSearchOrder, DHCPEnabled FROM Win32_NetworkAdapterConfiguration WHERE IPEnabled = TRUE"))
+                using (var s = _ctx.QueryWmi("SELECT Description, IPAddress, DefaultIPGateway, DNSServerSearchOrder, DHCPEnabled FROM Win32_NetworkAdapterConfiguration WHERE IPEnabled = TRUE"))
                 {
                     foreach (ManagementObject o in s.Get())
                     {
@@ -349,7 +543,7 @@ namespace WinSercheck
             // All Custom SMB Shares
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT Name, Path, Description FROM Win32_Share WHERE Type = 0"))
+                using (var s = _ctx.QueryWmi("SELECT Name, Path, Description FROM Win32_Share WHERE Type = 0"))
                 {
                     foreach (ManagementObject o in s.Get())
                     {
@@ -365,7 +559,7 @@ namespace WinSercheck
             // Local Administrators (SID S-1-5-32-544)
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT * FROM Win32_Group WHERE LocalAccount = TRUE AND SID = 'S-1-5-32-544'"))
+                using (var s = _ctx.QueryWmi("SELECT * FROM Win32_Group WHERE LocalAccount = TRUE AND SID = 'S-1-5-32-544'"))
                 {
                     foreach (ManagementObject grp in s.Get())
                     {
@@ -376,7 +570,7 @@ namespace WinSercheck
                                 string dom = Str(m["Domain"]);
                                 string nm = Str(m["Name"]);
                                 string cls = m.ClassPath != null ? m.ClassPath.ClassName : "Account";
-                                bool isLocal = Eq(dom, Environment.MachineName);
+                                bool isLocal = Eq(dom, _ctx.ShortMachineName);
                                 report.LocalAdmins.Add(new LocalAdminMember
                                 {
                                     Account = dom.Length > 0 ? (dom + "\\" + nm) : nm,
@@ -392,10 +586,10 @@ namespace WinSercheck
             catch { }
 
             // System Environment Variables & Custom PATH Directories
-            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            string winDir = _ctx.WindowsDir;
             try
             {
-                using (var envKey = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"))
+                using (var envKey = _ctx.OpenHklmSubKey(@"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"))
                 {
                     if (envKey != null)
                     {
@@ -463,7 +657,7 @@ namespace WinSercheck
 
             try
             {
-                var scope = new ManagementScope(@"\\.\root\Microsoft\Windows\Defender");
+                var scope = _ctx.GetScope(@"root\Microsoft\Windows\Defender", false);
                 scope.Connect();
                 using (var s = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT * FROM MSFT_MpComputerStatus")))
                 {
@@ -536,7 +730,7 @@ namespace WinSercheck
 
             try
             {
-                var scScope = new ManagementScope(@"\\.\root\SecurityCenter2");
+                var scScope = _ctx.GetScope(@"root\SecurityCenter2", false);
                 scScope.Connect();
                 using (var s = new ManagementObjectSearcher(scScope, new ObjectQuery("SELECT displayName, productState FROM AntiVirusProduct")))
                 {
@@ -595,13 +789,27 @@ namespace WinSercheck
             string xpath = "*[System[(Level=1 or Level=2) and TimeCreated[timediff(@SystemTime) <= 86400000]]]";
             const int maxEventsPerLog = 2000;
 
-            for (int i = 0; i < logNames.Length; i++)
+            EventLogSession evSession = null;
+            bool evRemoteErr = false;
+            try
+            {
+                if (_ctx.IsRemote) evSession = new EventLogSession(_ctx.TargetHost);
+            }
+            catch (Exception ex)
+            {
+                evRemoteErr = true;
+                _ctx.AddNote("Remote Event Log unavailable on " + _ctx.TargetHost + " (" + ex.Message + "). Ensure Remote Event Log Management firewall rules are enabled.");
+            }
+            try
+            {
+            for (int i = 0; i < logNames.Length && !evRemoteErr; i++)
             {
                 string logName = logNames[i];
                 try
                 {
                     var query = new EventLogQuery(logName, PathType.LogName, xpath);
                     query.ReverseDirection = true;
+                    if (evSession != null) query.Session = evSession;
                     using (var reader = new EventLogReader(query))
                     {
                         int scanned = 0;
@@ -652,8 +860,17 @@ namespace WinSercheck
                         }
                     }
                 }
-                catch { }
+                catch (Exception ex)
+                {
+                    if (_ctx.IsRemote && !evRemoteErr)
+                    {
+                        evRemoteErr = true;
+                        _ctx.AddNote("Remote Event Log read failed on " + _ctx.TargetHost + " (" + ex.Message + ").");
+                    }
+                }
             }
+            }
+            finally { if (evSession != null) { try { evSession.Dispose(); } catch { } } }
 
             report.RecentEvents = grouped.Values
                 .OrderBy(delegate(EventLogSummaryItem e) { return e.Level == "Critical" ? 0 : 1; })
@@ -698,12 +915,12 @@ namespace WinSercheck
         // =====================================================================
         private static void CollectVendorAndApps(ServerReport report)
         {
-            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+            string winDir = _ctx.WindowsDir;
 
             try
             {
                 var list = new List<ServiceDetailItem>();
-                using (var s = new ManagementObjectSearcher("SELECT Name, DisplayName, State, StartMode, StartName, PathName FROM Win32_Service"))
+                using (var s = _ctx.QueryWmi("SELECT Name, DisplayName, State, StartMode, StartName, PathName FROM Win32_Service"))
                 {
                     foreach (ManagementObject svc in s.Get())
                     {
@@ -743,6 +960,12 @@ namespace WinSercheck
             var ports = new List<ListeningPortItem>();
             var seenPorts = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 
+            if (_ctx.IsRemote)
+            {
+                CollectRemoteListeningPorts(ports, seenPorts, procMap, winDir);
+            }
+            else
+            {
             int tcpSize = 0;
             GetExtendedTcpTable(IntPtr.Zero, ref tcpSize, true, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
             if (tcpSize > 0)
@@ -804,6 +1027,7 @@ namespace WinSercheck
                 }
                 finally { Marshal.FreeHGlobal(buf); }
             }
+            }
             report.ListeningPorts = ports
                 .OrderByDescending(delegate(ListeningPortItem p) { return p.IsVendorProcess; })
                 .ThenBy(delegate(ListeningPortItem p) { return p.Protocol; })
@@ -818,8 +1042,7 @@ namespace WinSercheck
             {
                 try
                 {
-                    using (var baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, RegistryView.Registry64))
-                    using (var unKey = baseKey.OpenSubKey(regPaths[r]))
+                    using (var unKey = _ctx.OpenHklmSubKey(regPaths[r]))
                     {
                         if (unKey == null) continue;
                         foreach (string sub in unKey.GetSubKeyNames())
@@ -862,7 +1085,7 @@ namespace WinSercheck
             var fwRules = new List<FirewallRuleItem>();
             try
             {
-                using (var fk = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"))
+                using (var fk = _ctx.OpenHklmSubKey(@"SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules"))
                 {
                     if (fk != null)
                     {
@@ -907,7 +1130,7 @@ namespace WinSercheck
 
             try
             {
-                var store = new X509Store(StoreName.My, StoreLocation.LocalMachine);
+                var store = OpenMachineMyStore();
                 store.Open(OpenFlags.ReadOnly);
                 try
                 {
@@ -943,7 +1166,7 @@ namespace WinSercheck
             var set = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT ID, ParentID, Name FROM Win32_ServerFeature"))
+                using (var s = _ctx.QueryWmi("SELECT ID, ParentID, Name FROM Win32_ServerFeature"))
                 {
                     foreach (ManagementObject o in s.Get())
                     {
@@ -993,7 +1216,7 @@ namespace WinSercheck
             if (features.Contains("AD-Domain-Services")) report.RoleModules.Add(CollectAd());
             if (features.Contains("DNS") || features.Contains("DHCP")) report.RoleModules.Add(CollectDnsDhcp(features));
             if (features.Contains("FS-FileServer") || features.Contains("FS-DFS-Namespace") || features.Contains("FS-DFS-Replication")) report.RoleModules.Add(CollectFileDfs(report));
-            if (features.Contains("Web-Server") || File.Exists(GetIisConfigPath())) report.RoleModules.Add(CollectIis());
+            if (features.Contains("Web-Server") || (!_ctx.IsRemote && File.Exists(GetIisConfigPath()))) report.RoleModules.Add(CollectIis());
             if (features.Contains("Hyper-V")) report.RoleModules.Add(CollectHyperV());
             if (features.Contains("Failover-Clustering")) report.RoleModules.Add(CollectCluster());
 
@@ -1010,7 +1233,7 @@ namespace WinSercheck
             var mod = new RoleModuleReport { RoleName = "Active Directory Domain Services (Auto-Detected)", TableTitle = "Core AD Services Health", Columns = new List<string> { "Service", "Start Type", "State", "Status" } };
             try
             {
-                using (var dc = DomainController.GetDomainController(new DirectoryContext(DirectoryContextType.DirectoryServer, Environment.MachineName)))
+                using (var dc = DomainController.GetDomainController(new DirectoryContext(DirectoryContextType.DirectoryServer, _ctx.IsRemote ? _ctx.TargetHost : Environment.MachineName)))
                 {
                     var roles = dc.Roles.Cast<ActiveDirectoryRole>().Select(delegate(ActiveDirectoryRole r) { return r.ToString(); }).ToList();
                     mod.Summary["Domain / Forest"] = dc.Domain.Name + " / " + dc.Forest.Name;
@@ -1045,7 +1268,7 @@ namespace WinSercheck
                 {
                     try
                     {
-                        using (var zk = Registry.LocalMachine.OpenSubKey(rp))
+                        using (var zk = _ctx.OpenHklmSubKey(rp))
                         {
                             if (zk == null) continue;
                             foreach (string zn in zk.GetSubKeyNames())
@@ -1072,7 +1295,7 @@ namespace WinSercheck
                 int sc = 0;
                 try
                 {
-                    using (var sk = Registry.LocalMachine.OpenSubKey(@"SYSTEM\CurrentControlSet\Services\DHCPServer\Configuration\Subnets"))
+                    using (var sk = _ctx.OpenHklmSubKey(@"SYSTEM\CurrentControlSet\Services\DHCPServer\Configuration\Subnets"))
                     {
                         if (sk != null)
                         {
@@ -1102,7 +1325,7 @@ namespace WinSercheck
             {
                 try
                 {
-                    using (var k = Registry.LocalMachine.OpenSubKey(sp))
+                    using (var k = _ctx.OpenHklmSubKey(sp))
                     {
                         if (k == null) continue;
                         foreach (string r in k.GetSubKeyNames())
@@ -1125,12 +1348,14 @@ namespace WinSercheck
         {
             var mod = new RoleModuleReport { RoleName = "IIS Web Server (Auto-Detected)", TableTitle = "IIS Sites, Bindings & SSL Expiry", Columns = new List<string> { "Site Name", "Binding", "Physical Path", "SSL Expires", "Status" } };
             string cfg = GetIisConfigPath();
-            if (!File.Exists(cfg)) { mod.Summary["Status"] = "applicationHost.config not found"; return mod; }
+            bool iisExists = false;
+            try { iisExists = File.Exists(cfg); } catch { iisExists = false; }
+            if (!iisExists) { mod.Summary["Status"] = _ctx.IsRemote ? "applicationHost.config not accessible via ADMIN$" : "applicationHost.config not found"; return mod; }
 
             var certs = new List<DateTime>();
             try
             {
-                var st = new X509Store(StoreName.My, StoreLocation.LocalMachine);
+                var st = OpenMachineMyStore();
                 st.Open(OpenFlags.ReadOnly);
                 foreach (X509Certificate2 c in st.Certificates) if (c.NotAfter >= DateTime.Now) certs.Add(c.NotAfter);
                 st.Close();
@@ -1178,7 +1403,7 @@ namespace WinSercheck
             var sws = new List<string>();
             try
             {
-                var scope = new ManagementScope(@"\\.\root\virtualization\v2");
+                var scope = _ctx.GetScope(@"root\virtualization\v2", false);
                 scope.Connect();
                 using (var s = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT ElementName FROM Msvm_VirtualEthernetSwitch")))
                     foreach (ManagementObject o in s.Get()) if (Str(o["ElementName"]).Length > 0) sws.Add(Str(o["ElementName"]));
@@ -1215,8 +1440,7 @@ namespace WinSercheck
             int up = 0, tot = 0, fails = 0, warns = 0;
             try
             {
-                var opt = new ConnectionOptions { Impersonation = ImpersonationLevel.Impersonate, Authentication = AuthenticationLevel.PacketPrivacy };
-                var scope = new ManagementScope(@"\\.\root\MSCluster", opt);
+                var scope = _ctx.GetScope(@"root\MSCluster", true);
                 scope.Connect();
                 using (var s = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT Name FROM MSCluster_Cluster")))
                     foreach (ManagementObject c in s.Get()) cName = Str(c["Name"], cName);
@@ -1257,7 +1481,7 @@ namespace WinSercheck
             int sqlCount = 0, otherCount = 0, stopped = 0;
             try
             {
-                using (var sk = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL"))
+                using (var sk = _ctx.OpenHklmSubKey(@"SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL"))
                 {
                     if (sk != null)
                     {
@@ -1268,7 +1492,7 @@ namespace WinSercheck
                             string ed = "SQL Server", ver = "";
                             try
                             {
-                                using (var setup = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Microsoft SQL Server\" + instId + @"\Setup"))
+                                using (var setup = _ctx.OpenHklmSubKey(@"SOFTWARE\Microsoft\Microsoft SQL Server\" + instId + @"\Setup"))
                                 {
                                     if (setup != null) { ed = Str(setup.GetValue("Edition"), ed); ver = Str(setup.GetValue("Version")); }
                                 }
@@ -1286,7 +1510,7 @@ namespace WinSercheck
 
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT Name, DisplayName, State, PathName FROM Win32_Service"))
+                using (var s = _ctx.QueryWmi("SELECT Name, DisplayName, State, PathName FROM Win32_Service"))
                 {
                     foreach (ManagementObject svc in s.Get())
                     {
@@ -1349,7 +1573,7 @@ namespace WinSercheck
             {
                 try
                 {
-                    using (var s = new ManagementObjectSearcher("SELECT ShareName, PortName FROM Win32_Printer WHERE Shared = TRUE"))
+                    using (var s = _ctx.QueryWmi("SELECT ShareName, PortName FROM Win32_Printer WHERE Shared = TRUE"))
                         foreach (ManagementObject p in s.Get()) mod.Rows.Add(new List<string> { "Shared Printer", Str(p["ShareName"]), "Port: " + Str(p["PortName"]), "PASS" });
                 }
                 catch { }
@@ -1363,6 +1587,13 @@ namespace WinSercheck
         // =====================================================================
         private static void CollectSecurityAndRegistry(ServerReport report, HashSet<string> features)
         {
+            if (_ctx.IsRemote && !_ctx.HklmAvailable)
+            {
+                report.Registry.Add(new RegistryItem { Setting = "Remote Registry Access", Value = "Unavailable (enable RemoteRegistry service & TCP 445)", Status = "INFO" });
+                AddH(report.Hardening, "Remote", "Remote Registry Access", "Unavailable", "Enable RemoteRegistry & TCP 445 for full hardening baseline", "INFO");
+                return;
+            }
+
             var reasons = new List<string>();
             if (KeyExists(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending")) reasons.Add("CBS");
             if (KeyExists(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired")) reasons.Add("Windows Update");
@@ -1379,7 +1610,7 @@ namespace WinSercheck
 
             try
             {
-                using (var rk = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"))
+                using (var rk = _ctx.OpenHklmSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"))
                 {
                     if (rk != null)
                     {
@@ -1429,7 +1660,7 @@ namespace WinSercheck
                 var tr = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 try
                 {
-                    using (var lk = Registry.LocalMachine.OpenSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Listener"))
+                    using (var lk = _ctx.OpenHklmSubKey(@"SOFTWARE\Microsoft\Windows\CurrentVersion\WSMAN\Listener"))
                         if (lk != null) foreach (string sub in lk.GetSubKeyNames()) { if (Has(sub, "HTTPS")) tr.Add("HTTPS"); else if (Has(sub, "HTTP")) tr.Add("HTTP"); }
                 }
                 catch { }
@@ -1479,11 +1710,15 @@ namespace WinSercheck
                 Type t = Type.GetTypeFromProgID("Schedule.Service");
                 if (t == null) return;
                 object sched = Activator.CreateInstance(t);
-                ComCall(sched, "Connect");
+                if (_ctx.IsRemote) ComCall(sched, "Connect", _ctx.TargetHost);
+                else ComCall(sched, "Connect");
                 object root = ComCall(sched, "GetFolder", "\\");
                 WalkTaskFolder(root, report.Tasks);
             }
-            catch { }
+            catch (Exception ex)
+            {
+                if (_ctx.IsRemote) _ctx.AddNote("Remote Task Scheduler unavailable on " + _ctx.TargetHost + " (" + ex.Message + ").");
+            }
         }
 
         private static void WalkTaskFolder(object folder, List<ScheduledTaskItem> list)
@@ -1550,9 +1785,13 @@ namespace WinSercheck
 
         private static void CollectHostsFile(ServerReport report)
         {
-            string hp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
-            if (!File.Exists(hp)) return;
-            foreach (string raw in File.ReadAllLines(hp))
+            try
+            {
+                string hp = _ctx.IsRemote
+                    ? (@"\\" + _ctx.TargetHost + @"\ADMIN$\System32\drivers\etc\hosts")
+                    : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"drivers\etc\hosts");
+                if (!File.Exists(hp)) return;
+                foreach (string raw in File.ReadAllLines(hp))
             {
                 string line = raw.Trim();
                 if (line.Length == 0 || line.StartsWith("#")) continue;
@@ -1560,8 +1799,13 @@ namespace WinSercheck
                 int h = line.IndexOf('#');
                 if (h >= 0) { comment = line.Substring(h + 1).Trim(); line = line.Substring(0, h).Trim(); }
                 string[] parts = line.Split(new char[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 2)
-                    report.Hosts.Add(new HostsEntry { IpAddress = parts[0], Hostnames = string.Join(", ", parts.Skip(1).ToArray()), Comment = comment });
+                    if (parts.Length >= 2)
+                        report.Hosts.Add(new HostsEntry { IpAddress = parts[0], Hostnames = string.Join(", ", parts.Skip(1).ToArray()), Comment = comment });
+                }
+            }
+            catch
+            {
+                if (_ctx.IsRemote) _ctx.AddNote("Remote hosts file not read (ADMIN$ share unavailable on " + _ctx.TargetHost + ").");
             }
         }
 
@@ -1738,8 +1982,9 @@ namespace WinSercheck
             sb.AppendLine("@media(max-width:960px){.sidebar{display:none}}@media print{.no-print,.sidebar{display:none!important}header{position:static}}");
             sb.AppendLine("</style></head><body>");
 
-            sb.AppendLine("<header><div class=\"hdr-flex\"><div><h1>" + E(r.Hostname) + " <span class=\"ver-pill\">v0.2-dev &middot; In Development</span> " + Badge(scoreStatus) + "</h1>");
-            sb.AppendLine("<div class=\"meta\">" + E(r.OsName) + " (Build " + E(r.OsBuild) + ") &middot; Domain: " + E(r.Domain) + " &middot; Generated " + E(r.GeneratedAt) + "</div></div>");
+            string modeSuffix = Eq(r.ScanMode, "Local") ? "" : (" &middot; " + E(r.ScanMode));
+            sb.AppendLine("<header><div class=\"hdr-flex\"><div><h1>" + E(r.Hostname) + " <span class=\"ver-pill\">v0.3-dev &middot; In Development</span> " + Badge(scoreStatus) + "</h1>");
+            sb.AppendLine("<div class=\"meta\">" + E(r.OsName) + " (Build " + E(r.OsBuild) + ") &middot; Domain: " + E(r.Domain) + " &middot; Generated " + E(r.GeneratedAt) + modeSuffix + "</div></div>");
             sb.AppendLine("<div class=\"no-print\" style=\"display:flex;gap:8px;flex-wrap:wrap\"><button class=\"btn\" onclick=\"toggleTheme()\">Light / Dark</button><button class=\"btn\" onclick=\"downloadJson()\">Export JSON</button><button class=\"btn\" onclick=\"toggleAll(true)\">Expand All</button><button class=\"btn\" onclick=\"toggleAll(false)\">Collapse All</button><button class=\"btn\" onclick=\"window.print()\">Print / PDF</button></div></div></header>");
 
             sb.AppendLine("<div class=\"shell\">");
@@ -1773,6 +2018,13 @@ namespace WinSercheck
             sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Ports &amp; SSL Certs " + Badge(certStatus) + "</div><div class=\"kpi-val\">" + r.ListeningPorts.Count + " Active Ports</div><div class=\"kpi-sub\">" + vendorPorts + " vendor &middot; " + r.Certificates.Count + " SSL cert(s)</div></div>");
             sb.AppendLine("<div class=\"kpi\"><div class=\"kpi-lbl\">Disk, Patch &amp; Reboot " + Badge(diskRebootStatus) + "</div><div class=\"kpi-val\">" + E(diskMain) + "</div><div class=\"kpi-sub\">" + (r.PendingReboot ? "Reboot Pending" : "No Reboot") + " &middot; " + r.UptimeDays + "d up</div></div>");
             sb.AppendLine("</section>");
+
+            if (r.ScanNotes != null && r.ScanNotes.Count > 0)
+            {
+                sb.AppendLine("<div style=\"background:var(--card);border:1px solid #f59e0b;border-left:4px solid #f59e0b;border-radius:10px;padding:10px 14px;margin-bottom:14px;font-size:12px\"><strong>Remote Scan Notes:</strong><ul style=\"margin:6px 0 0 18px;padding:0\">");
+                foreach (string note in r.ScanNotes) sb.AppendLine("<li>" + E(note) + "</li>");
+                sb.AppendLine("</ul></div>");
+            }
 
             // 0. Executive Summary of Findings (Prioritized action table with jump links)
             sb.AppendLine("<details id=\"sec-findings\" class=\"sec-card\" data-cat=\"health\" open><summary><span>Executive Summary of Findings<span class=\"sum-sub\">" + critF + " action required, " + warnF + " warning(s)</span></span>" + Badge(critF > 0 ? "FAIL" : warnF > 0 ? "WARN" : "PASS") + "</summary><div class=\"sec-body\">");
@@ -1998,12 +2250,74 @@ namespace WinSercheck
         // =====================================================================
         // COMPACT HELPERS
         // =====================================================================
+        private static void CollectRemoteListeningPorts(List<ListeningPortItem> ports, HashSet<string> seenPorts, Dictionary<int, ProcInfo> procMap, string winDir)
+        {
+            try
+            {
+                var scope = _ctx.GetScope(@"root\StandardCimv2", false);
+                scope.Connect();
+                using (var s = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT LocalAddress, LocalPort, OwningProcess, State FROM MSFT_NetTCPConnection WHERE State = 2")))
+                {
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        string ip = Str(SafeWmi(o, "LocalAddress"));
+                        if (ip.Length == 0 || Has(ip, ":")) continue;
+                        int port = ToInt(SafeWmi(o, "LocalPort"));
+                        int pid = ToInt(SafeWmi(o, "OwningProcess"));
+                        ProcInfo pi = LookupProc(pid, procMap);
+                        bool isVendor = IsVendorExe(pi.Path, winDir, pid);
+                        if (port >= 49152 && !isVendor) continue;
+                        string key = "TCP:" + ip + ":" + port + ":" + pid;
+                        if (!seenPorts.Add(key)) continue;
+                        ports.Add(new ListeningPortItem { Protocol = "TCP", LocalAddress = ip, Port = port, Pid = pid, ProcessName = pi.Name, ExecutablePath = pi.Path.Length == 0 ? "(System / Protected)" : pi.Path, IsVendorProcess = isVendor, Status = "INFO" });
+                    }
+                }
+                using (var s = new ManagementObjectSearcher(scope, new ObjectQuery("SELECT LocalAddress, LocalPort, OwningProcess FROM MSFT_NetUDPEndpoint")))
+                {
+                    foreach (ManagementObject o in s.Get())
+                    {
+                        string ip = Str(SafeWmi(o, "LocalAddress"));
+                        if (ip.Length == 0 || Has(ip, ":")) continue;
+                        int port = ToInt(SafeWmi(o, "LocalPort"));
+                        int pid = ToInt(SafeWmi(o, "OwningProcess"));
+                        ProcInfo pi = LookupProc(pid, procMap);
+                        bool isVendor = IsVendorExe(pi.Path, winDir, pid);
+                        if (!isVendor && port > 10000) continue;
+                        string key = "UDP:" + ip + ":" + port + ":" + pid;
+                        if (!seenPorts.Add(key)) continue;
+                        ports.Add(new ListeningPortItem { Protocol = "UDP", LocalAddress = ip, Port = port, Pid = pid, ProcessName = pi.Name, ExecutablePath = pi.Path.Length == 0 ? "(System / Protected)" : pi.Path, IsVendorProcess = isVendor, Status = "INFO" });
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _ctx.AddNote("Remote listening ports unavailable via root\\StandardCimv2 on " + _ctx.TargetHost + " (" + ex.Message + ").");
+            }
+        }
+
+        private static X509Store OpenMachineMyStore()
+        {
+            return _ctx.IsRemote
+                ? new X509Store(@"\\" + _ctx.TargetHost + @"\My", StoreLocation.LocalMachine)
+                : new X509Store(StoreName.My, StoreLocation.LocalMachine);
+        }
+
+        private static string SanitizeFileName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return "server";
+            char[] bad = Path.GetInvalidFileNameChars();
+            var sb = new StringBuilder(name.Length);
+            for (int i = 0; i < name.Length; i++)
+                sb.Append(Array.IndexOf(bad, name[i]) >= 0 ? '_' : name[i]);
+            return sb.ToString();
+        }
+
         private static Dictionary<int, ProcInfo> BuildProcessMap()
         {
             var map = new Dictionary<int, ProcInfo>();
             try
             {
-                using (var s = new ManagementObjectSearcher("SELECT ProcessId, Name, ExecutablePath FROM Win32_Process"))
+                using (var s = _ctx.QueryWmi("SELECT ProcessId, Name, ExecutablePath FROM Win32_Process"))
                     foreach (ManagementObject o in s.Get())
                         map[ToInt(o["ProcessId"])] = new ProcInfo { Name = Str(o["Name"]), Path = Str(o["ExecutablePath"]) };
             }
@@ -2017,8 +2331,12 @@ namespace WinSercheck
             if (pid == 4) return new ProcInfo { Name = "System", Path = @"C:\Windows\System32\ntoskrnl.exe" };
             ProcInfo pi;
             if (map.TryGetValue(pid, out pi)) return pi;
-            try { using (Process p = Process.GetProcessById(pid)) return new ProcInfo { Name = p.ProcessName, Path = "" }; }
-            catch { return new ProcInfo { Name = "PID " + pid, Path = "" }; }
+            if (!_ctx.IsRemote)
+            {
+                try { using (Process p = Process.GetProcessById(pid)) return new ProcInfo { Name = p.ProcessName, Path = "" }; }
+                catch { }
+            }
+            return new ProcInfo { Name = "PID " + pid, Path = "" };
         }
 
         private static bool IsVendorExe(string path, string winDir, int pid)
@@ -2039,13 +2357,13 @@ namespace WinSercheck
         private static object ComProp(object obj, string name) { return obj.GetType().InvokeMember(name, BindingFlags.GetProperty, null, obj, null); }
         private static object ComCall(object obj, string name, params object[] args) { return obj.GetType().InvokeMember(name, BindingFlags.InvokeMethod, null, obj, args); }
         private static void AddH(List<HardeningCheck> list, string cat, string ctrl, string cur, string rec, string st) { list.Add(new HardeningCheck { Category = cat, Control = ctrl, Current = cur, Recommended = rec, Status = st }); }
-        private static bool ServiceExists(string name) { try { using (var sc = new ServiceController(name)) { var s = sc.Status; return true; } } catch { return false; } }
-        private static string GetServiceState(string name) { try { using (var sc = new ServiceController(name)) return sc.Status.ToString(); } catch { return "Not Installed"; } }
-        private static bool KeyExists(string path) { try { using (var k = Registry.LocalMachine.OpenSubKey(path)) return k != null; } catch { return false; } }
-        private static object GetRegValue(string path, string name) { try { using (var k = Registry.LocalMachine.OpenSubKey(path)) return k != null ? k.GetValue(name) : null; } catch { return null; } }
+        private static bool ServiceExists(string name) { try { using (var sc = _ctx.IsRemote ? new ServiceController(name, _ctx.TargetHost) : new ServiceController(name)) { var s = sc.Status; return true; } } catch { return false; } }
+        private static string GetServiceState(string name) { try { using (var sc = _ctx.IsRemote ? new ServiceController(name, _ctx.TargetHost) : new ServiceController(name)) return sc.Status.ToString(); } catch { return "Not Installed"; } }
+        private static bool KeyExists(string path) { try { using (var k = _ctx.OpenHklmSubKey(path)) return k != null; } catch { return false; } }
+        private static object GetRegValue(string path, string name) { try { using (var k = _ctx.OpenHklmSubKey(path)) return k != null ? k.GetValue(name) : null; } catch { return null; } }
         private static int? GetRegInt(string path, string name) { object v = GetRegValue(path, name); int i; return (v != null && int.TryParse(v.ToString(), out i)) ? (int?)i : null; }
         private static string Fmt(int? v) { return v.HasValue ? v.Value.ToString() : "Not Configured"; }
-        private static string GetIisConfigPath() { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"inetsrv\config\applicationHost.config"); }
+        private static string GetIisConfigPath() { return _ctx.IsRemote ? (@"\\" + _ctx.TargetHost + @"\ADMIN$\System32\inetsrv\config\applicationHost.config") : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), @"inetsrv\config\applicationHost.config"); }
         private static string Str(object v, string def = "") { return v != null ? v.ToString().Trim() : def; }
         private static int ToInt(object v, int def = 0) { int i; return (v != null && int.TryParse(v.ToString(), out i)) ? i : def; }
         private static double ToDouble(object v) { double d; return (v != null && double.TryParse(v.ToString(), out d)) ? d : 0.0; }
